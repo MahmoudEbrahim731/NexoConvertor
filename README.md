@@ -15,6 +15,37 @@
 
 ---
 
+## Interface
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/Screenshot%202026-12-30%20000525.png" alt="Monochrome Obsidian (Dark)" width="100%" />
+      <br />
+      <sub><strong>Monochrome Obsidian (Dark)</strong></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/Screenshot%202026-12-30%20000449.png" alt="Studio Platinum (Light)" width="100%" />
+      <br />
+      <sub><strong>Studio Platinum (Light)</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/Screenshot%202026-12-29%20235427.png" alt="File Queue & Contextual PDF Options" width="100%" />
+      <br />
+      <sub><strong>File Queue &amp; Contextual PDF Options</strong></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/Screenshot%202026-12-29%20235541.png" alt="Format Selector & Watch Folder Drawer" width="100%" />
+      <br />
+      <sub><strong>Format Selector &amp; Watch Folder Drawer</strong></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Key Features
 
 ### Supported Formats
