@@ -9,7 +9,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 APP_NAME = "NexoConvertor"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_USER_MODEL_ID = "NexoConvertor.Desktop.App.1"
 
 

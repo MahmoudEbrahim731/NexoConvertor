@@ -9,7 +9,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-12151C?style=flat-square&labelColor=262B36)
 ![Stack](https://img.shields.io/badge/Stack-Python%20%7C%20PySide6-12151C?style=flat-square&labelColor=262B36)
 ![Privacy](https://img.shields.io/badge/Privacy-100%25%20Offline-12151C?style=flat-square&labelColor=262B36)
-![Version](https://img.shields.io/badge/Version-v1.0.0-12151C?style=flat-square&labelColor=262B36)
+![Version](https://img.shields.io/badge/Version-v1.1.0-12151C?style=flat-square&labelColor=262B36)
 
 </div>
 
@@ -21,21 +21,22 @@
 
 | Category | Formats | Notes |
 | :--- | :--- | :--- |
-| **Documents** | `PDF`, `DOCX`, `MD`, `TXT`, `HTML`, `RTF` | UTF-8 with Arabic RTL & English LTR fidelity, headings, lists, and tables |
-| **Data** | `CSV`, `XLSX`, `JSON`, `XML`, `MD` | Preserves leading zeros; multi-file CSV merge creates separate Excel sheets |
-| **Images** | `PNG`, `JPG` / `JPEG`, `WEBP`, `BMP`, `TIFF`, `ICO`, `PDF` | Pillow `LANCZOS` resampling, EXIF orientation preservation, multi-page PDF/TIFF |
+| **Documents** | `PDF`, `DOCX`, `MD`, `TXT`, `HTML`, `RTF`, `EPUB` | UTF-8 with Arabic RTL & English LTR fidelity, headings, lists, tables, and full offline PDF tools |
+| **Data** | `CSV`, `XLSX`, `JSON`, `XML`, `MD` | Auto-sniffs CSV delimiters, Excel-safe UTF-8 BOM, JSONL/Minified JSON, streaming large XLSX |
+| **Images** | `PNG`, `JPG` / `JPEG`, `WEBP`, `BMP`, `TIFF`, `ICO`, `HEIC`, `AVIF`, `SVG`, `PDF` | Pillow `LANCZOS` resampling, EXIF strip, PNG-8 quantize, animated GIF/WEBP/TIFF, A4/DPI PDF fit |
 | **Media** | `MP4`, `MKV`, `MOV`, `AVI`, `GIF`, `MP3`, `WAV`, `FLAC`, `OGG` | Powered by local offline FFmpeg (auto-detected from `./bin/` or `PATH`) |
 
-### Multi-File Merging & Smart Optimization
-- **Exact Queue-Order Merging:** Combine multiple homogeneous or mixed files (e.g., multiple PDFs → single `.md` / `.pdf` / `.docx`, multiple CSVs → multi-sheet `.xlsx`, multiple images → multi-page `.pdf` / `.tiff` / `.gif`) in the exact drag-and-drop sequence. Includes an optional `Include Source File Headers / Dividers` toggle (off by default).
-- **PDF Page Ranges & Encryption:** Filter pages inline on any queued PDF (`1-5, 8, 12-15` or `All`) across single conversions, merges, and OCR. Encrypted PDFs prompt for a password and decrypt strictly in memory without saving credentials.
-- **Smart Resize & Compression:** Optional `Original (Lossless)`, `Balanced`, and `Compact` presets supporting same-format optimization (`PDF → PDF`, `JPG → JPG`, `PNG → PNG`, `WEBP → WEBP`, and video resolution scaling `1080p` / `720p` / `Original`) with aspect-ratio lock enabled by default.
-- **Fidelity Report Badge:** Displays a concise summary badge after every job (pages/files processed and size reduction percentage) with one-click **Open File** and **Open Folder** actions.
+### Multi-File Merging, Offline PDF Suite & Smart Optimization
+- **Exact Queue-Order Merging:** Combine multiple homogeneous or mixed files (e.g., multiple PDFs → single `.md` / `.pdf` / `.docx`, multiple CSVs → multi-sheet `.xlsx`, multiple images → multi-page `.pdf` / `.tiff` / `.gif`) in exact drag-and-drop sequence, with an inline editable merged filename field and optional `Include Source File Headers / Dividers` toggle.
+- **Offline PDF Tools Suite:** Split/Burst PDFs (every page, every *N* pages, or custom semicolon ranges `1-3; 4-6`), AES-256 Encrypt & Permanent Unlock, Global & Per-Page Rotate (`90°`/`180°`/`270°`), Searchable PDF OCR layer, 3-tier DPI compression (`72`/`150`/`300`) + Grayscale + Strip Metadata, and diagonal vector Watermarks & `Page X of Y` footers.
+- **Visual PDF Thumbnails & Live Page Ranges:** Double-click any queued PDF to toggle page inclusion or rotate individual pages in an async thumbnail grid; inline per-file PDF page-count pills (`24 pp`) validate ranges live before converting.
+- **Smart Resize, Privacy & Naming Patterns:** Optional `Original (Lossless)`, `Balanced`, and `Compact` presets, EXIF/GPS stripping, PNG-8 quantization, custom quality overrides, and configurable Output Naming Patterns (`{name}`, `{ext}`, `{date}`, `{time}`, `{index}`).
+- **Real-Time Per-Row Size Delta & Fidelity Report:** Displays per-row size deltas (`4.8 MB → 1.2 MB (-75%)`), per-row `Reveal Output (↗)` buttons, one-click `Retry Failed` on partial batches, and a dismissible Fidelity Report Badge.
 
 ### Workflow & Windows Integration
-- **Effortless Intake:** Drag-and-drop files or folders, or press `Ctrl+V` anywhere in the window to paste screenshots, plain/rich text, or copied file paths directly into the queue.
-- **Quick Presets & Watch Folder:** Ships with built-in presets (*Merge PDFs → Single Markdown*, *Resize & Compress Images → WebP*, *Scanned PDF → Arabic/English Text*), supports custom saved presets, and includes an event-driven **Watch Folder** with 1.5s write-stability debouncing (~0% idle CPU).
-- **Desktop Polish:** Monochrome **Obsidian & Titanium (Dark)** and **Studio Platinum (Light)** themes with native Windows title-bar syncing, Quick Preview modal, Conversion History drawer, System Tray minimize, single-instance IPC, optional Explorer Right-Click menu, and `%APPDATA%\NexoConvertor` persistence.
+- **Effortless Intake:** Full-window frosted drag-and-drop overlay, or press `Ctrl+V` anywhere to paste screenshots, plain/rich text, or copied file paths directly into the queue.
+- **Expanded Presets & Watch Folder:** Ships with built-in presets, saves all PDF/Image/Data/Naming options in custom presets (`%APPDATA%\NexoConvertor`), and includes an event-driven **Watch Folder** with 1.5s write-stability debouncing (~0% idle CPU).
+- **Desktop Polish & Opt-In Update Check:** Monochrome **Obsidian & Titanium (Dark)** and **Studio Platinum (Light)** themes with native Windows title-bar syncing, Conversion History drawer, System Tray minimize, single-instance IPC, optional **Remember Last Output Folder**, Windows Explorer Right-Click menu, and a strictly manual opt-in **Check for Updates** button in Settings (zero background network calls).
 
 <details>
 <summary><strong>Keyboard Shortcuts</strong></summary>
@@ -75,14 +76,14 @@ winget install Gyan.FFmpeg
 
 ## Download & Installation (Windows)
 
-1. Download **`NexoConvertor Setup.exe`** from the [**Latest GitHub Release**](https://github.com/MahmoudEbrahim731/NexoConvertor/releases/latest).
+1. Download **`NexoConvertor Setup.exe`** (installer) or **`NexoConvertor-1.1.0-Portable.zip`** (no-install portable bundle) along with **`SHA256SUMS.txt`** from the [**Latest GitHub Release**](https://github.com/MahmoudEbrahim731/NexoConvertor/releases/latest).
 2. Run **`NexoConvertor Setup.exe`**.
    - *Windows Defender SmartScreen note:* Because this open-source installer is not commercially code-signed, Windows may display *"Windows protected your PC"*. Click **More info → Run anyway** to proceed.
 3. In the Setup Wizard, choose your install mode:
    - **Install for me only** (no administrator privileges required), or
    - **Install for all users** (installs to `Program Files`).
-4. Select optional tasks:
-   - **Create a desktop shortcut** (checked by default; a Start Menu shortcut is always created).
+4. Select optional tasks (both checked by default):
+   - **Create a desktop shortcut** (a Start Menu shortcut is always created).
    - **Add "Convert with NexoConvertor" to Windows Right-Click Menu** (on Windows 11, find it under **Show more options** or press `Shift + Right-Click`).
 5. Click **Install** and optionally check **Launch NexoConvertor** on completion.
 
@@ -125,5 +126,5 @@ python scripts/build_installer.py
 ## Privacy & Architecture
 
 - **100% Local Processing:** All document, data, image, OCR, and media operations execute strictly on your machine—no files or text ever leave your device.
-- **Zero Telemetry & Zero Credential Storage:** No analytics, update pings, or cloud API keys. Passwords entered for encrypted PDFs are used in memory only and never logged or written to disk.
+- **Zero Telemetry & Zero Credential Storage:** No analytics, background update pings, or cloud API keys (the optional **Check for Updates** button only queries GitHub Releases when you explicitly click it). Passwords entered for encrypted PDFs are used in memory only and never logged or written to disk.
 - **Clean Persistence:** User settings, custom presets, conversion history, and rotating logs are stored in `%APPDATA%\NexoConvertor\`, keeping the installation directory read-only and cleanly uninstallable.

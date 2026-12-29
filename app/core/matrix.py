@@ -50,8 +50,11 @@ AUDIO_FORMATS: tuple[FileFormat, ...] = (
 MEDIA_FORMATS: tuple[FileFormat, ...] = VIDEO_FORMATS + (FileFormat.GIF,) + AUDIO_FORMATS
 
 _DOC_SET = set(DOC_FORMATS)
+_DOC_INPUT_SET = _DOC_SET | {FileFormat.EPUB}
 _DATA_SET = set(DATA_FORMATS)
 _RASTER_SET = set(RASTER_IMAGE_FORMATS)
+_RASTER_INPUT_SET = _RASTER_SET | {FileFormat.HEIC, FileFormat.AVIF}
+_IMAGE_INPUT_SET = _RASTER_INPUT_SET | {FileFormat.SVG}
 _VIDEO_SET = set(VIDEO_FORMATS)
 _AUDIO_SET = set(AUDIO_FORMATS)
 
@@ -85,6 +88,14 @@ def _build_single_targets() -> dict[FileFormat, list[FileFormat]]:
             t.extend([FileFormat.CSV, FileFormat.XLSX, FileFormat.JSON, FileFormat.XML])
         targets[fmt] = t
 
+    targets[FileFormat.EPUB] = [
+        FileFormat.PDF,
+        FileFormat.MD,
+        FileFormat.TXT,
+        FileFormat.HTML,
+        FileFormat.DOCX,
+    ]
+
     for fmt in (FileFormat.CSV, FileFormat.XLSX, FileFormat.JSON, FileFormat.XML):
         t = [f for f in DATA_FORMATS if f != fmt]
         t.extend([FileFormat.HTML, FileFormat.TXT, FileFormat.PDF])
@@ -94,6 +105,18 @@ def _build_single_targets() -> dict[FileFormat, list[FileFormat]]:
         t = [f for f in IMAGE_FORMATS if f != fmt]
         t.extend([FileFormat.GIF, FileFormat.MD, FileFormat.TXT, FileFormat.DOCX, FileFormat.HTML, FileFormat.RTF])
         targets[fmt] = t
+
+    for fmt in (FileFormat.HEIC, FileFormat.AVIF):
+        t = list(IMAGE_FORMATS)
+        t.extend([FileFormat.GIF, FileFormat.MD, FileFormat.TXT, FileFormat.DOCX, FileFormat.HTML, FileFormat.RTF])
+        targets[fmt] = t
+
+    targets[FileFormat.SVG] = [
+        FileFormat.PNG,
+        FileFormat.JPG,
+        FileFormat.WEBP,
+        FileFormat.PDF,
+    ]
 
     for fmt in VIDEO_FORMATS:
         t = [f for f in VIDEO_FORMATS if f != fmt]
@@ -123,11 +146,11 @@ SINGLE_TARGETS: dict[FileFormat, list[FileFormat]] = _build_single_targets()
 
 
 def get_category(fmt: FileFormat) -> FormatCategory:
-    if fmt in _DOC_SET:
+    if fmt in _DOC_INPUT_SET:
         return FormatCategory.DOCUMENT
     if fmt in _DATA_SET:
         return FormatCategory.DATA
-    if fmt in _RASTER_SET:
+    if fmt in _IMAGE_INPUT_SET:
         return FormatCategory.IMAGE
     return FormatCategory.MEDIA
 
@@ -168,7 +191,7 @@ def get_valid_merge_targets(formats: list[FileFormat]) -> list[FileFormat]:
                 result.append(item)
 
     # Pure or mixed Documents + Data -> Document/Text targets
-    if fset <= (_DOC_SET | _DATA_SET):
+    if fset <= (_DOC_INPUT_SET | _DATA_SET):
         _add(
             FileFormat.MD,
             FileFormat.PDF,
@@ -194,8 +217,9 @@ def get_valid_merge_targets(formats: list[FileFormat]) -> list[FileFormat]:
         result = []
         _add(*prioritized)
 
-    # Pure Raster Images -> Multi-page PDF, OCR Document outputs, TIFF, animated GIF, ICO
-    if fset <= _RASTER_SET:
+    # Pure Raster Images -> Multi-page PDF, OCR Document outputs, TIFF, animated GIF
+    # (ICO excluded from multi-image merge: single-icon target only; FIX-14)
+    if fset <= _RASTER_INPUT_SET:
         _add(
             FileFormat.PDF,
             FileFormat.MD,
@@ -205,11 +229,10 @@ def get_valid_merge_targets(formats: list[FileFormat]) -> list[FileFormat]:
             FileFormat.RTF,
             FileFormat.TIFF,
             FileFormat.GIF,
-            FileFormat.ICO,
         )
 
     # Mixed Documents + Images (+ Data) -> Unified PDF or OCR-backed Document outputs
-    if fset <= (_DOC_SET | _DATA_SET | _RASTER_SET):
+    if fset <= (_DOC_INPUT_SET | _DATA_SET | _RASTER_INPUT_SET):
         _add(
             FileFormat.PDF,
             FileFormat.MD,

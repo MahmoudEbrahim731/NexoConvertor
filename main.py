@@ -11,7 +11,11 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from app.config import APP_NAME, APP_USER_MODEL_ID, get_asset_path, setup_logging
-from app.core.ipc import SingleInstanceServer, try_send_to_existing_instance
+from app.core.ipc import (
+    SingleInstanceServer,
+    acquire_single_instance_lock,
+    try_send_to_existing_instance,
+)
 from app.ui.main_window import MainWindow
 
 
@@ -67,7 +71,17 @@ def _install_smoke_check(window: MainWindow, report_path: Path) -> None:
 
     heavy_loaded_at_startup = [
         mod
-        for mod in ("pandas", "openpyxl", "pymupdf", "fitz", "docx", "PIL", "pytesseract")
+        for mod in (
+            "pandas",
+            "openpyxl",
+            "pymupdf",
+            "fitz",
+            "docx",
+            "PIL",
+            "pillow_heif",
+            "pytesseract",
+            "PySide6.QtSvg",
+        )
         if mod in sys.modules
     ]
 
@@ -113,6 +127,9 @@ def _install_smoke_check(window: MainWindow, report_path: Path) -> None:
             "pymupdf",
             "docx",
             "PIL",
+            "PIL.ImageCms",
+            "pillow_heif",
+            "PySide6.QtSvg",
             "pandas",
             "openpyxl",
             "pytesseract",
@@ -166,8 +183,17 @@ def main() -> int:
     _bind_windows_taskbar_id()
 
     cli_paths, smoke_report = _parse_cli_args(sys.argv)
-    if smoke_report is None and try_send_to_existing_instance(cli_paths):
-        return 0
+    instance_lock = None
+    if smoke_report is None:
+        instance_lock = acquire_single_instance_lock()
+        if instance_lock is None:
+            # Another instance is already running or booting (e.g. Explorer multi-select); retry delivery
+            if try_send_to_existing_instance(cli_paths, retries=25, retry_delay_ms=150):
+                return 0
+            # Primary exited before we connected; try taking over cleanly
+            instance_lock = acquire_single_instance_lock()
+            if instance_lock is None and try_send_to_existing_instance(cli_paths, retries=10, retry_delay_ms=150):
+                return 0
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
@@ -183,7 +209,19 @@ def main() -> int:
     ipc_server.files_received.connect(window.add_files_to_queue)
     ipc_server.activate_requested.connect(window.summon_window)
     ipc_server.start()
-    app.aboutToQuit.connect(ipc_server.close)
+
+    def _cleanup_on_quit() -> None:
+        ipc_server.close()
+        if instance_lock is not None:
+            instance_lock.unlock()
+        ocr_mod = sys.modules.get("app.core.ocr_engine")
+        if ocr_mod is not None and hasattr(ocr_mod, "terminate_active_subprocesses"):
+            ocr_mod.terminate_active_subprocesses()
+        media_mod = sys.modules.get("app.core.converters.media")
+        if media_mod is not None and hasattr(media_mod, "terminate_active_subprocesses"):
+            media_mod.terminate_active_subprocesses()
+
+    app.aboutToQuit.connect(_cleanup_on_quit)
 
     if cli_paths:
         window.add_files_to_queue(cli_paths)

@@ -10,6 +10,7 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 from app.core.models import FileFormat
 
 DEBOUNCE_SECONDS = 1.5
+_PARTIAL_DOWNLOAD_SUFFIXES = frozenset({".crdownload", ".part", ".tmp", ".download", ".partial"})
 
 
 class WatchFolderService(QObject):
@@ -68,6 +69,13 @@ class WatchFolderService(QObject):
         self._watch_dir = None
         self.status_changed.emit(False, "Watch Folder paused")
 
+    def mark_seen(self, path: Path) -> None:
+        """Register an output path as already seen so watch-folder outputs never re-trigger (FIX-18)."""
+        try:
+            self._seen_files.add(path.resolve())
+        except OSError:
+            pass
+
     def _on_directory_changed(self, _path: str) -> None:
         if not self._active or self._watch_dir is None:
             return
@@ -83,6 +91,8 @@ class WatchFolderService(QObject):
             if not child.is_file():
                 continue
             if child.name.startswith(".nexo_tmp_"):
+                continue
+            if child.suffix.lower() in _PARTIAL_DOWNLOAD_SUFFIXES:
                 continue
             resolved = child.resolve()
             if resolved in self._seen_files or resolved in self._pending:
@@ -117,6 +127,13 @@ class WatchFolderService(QObject):
             if st.st_size != prev_size or st.st_mtime != prev_mtime or st.st_size == 0:
                 self._pending[path] = (st.st_size, st.st_mtime, ts)
             elif (ts - stable_since) >= self._debounce_seconds:
+                # FIX-18: Verify file is readable (not locked by an active writer) before emitting
+                try:
+                    with path.open("rb") as fh:
+                        fh.read(1)
+                except OSError:
+                    self._pending[path] = (st.st_size, st.st_mtime, ts)
+                    continue
                 to_remove.append(path)
                 self._seen_files.add(path)
                 ready.append(path)

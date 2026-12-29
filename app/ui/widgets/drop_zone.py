@@ -144,9 +144,9 @@ class DropZoneWidget(QFrame):
         layout.addSpacing(10)
 
         legend = QLabel(
-            "Documents: PDF, DOCX, MD, TXT, HTML, RTF  |  "
+            "Documents: PDF, DOCX, MD, TXT, HTML, RTF, EPUB  |  "
             "Data: CSV, XLSX, JSON, XML, MD\n"
-            "Images: PNG, JPG, WEBP, BMP, TIFF, ICO, PDF  |  "
+            "Images: PNG, JPG, WEBP, HEIC, AVIF, SVG, BMP, TIFF, ICO, PDF  |  "
             "Media: MP4, MKV, MOV, AVI, GIF, MP3, WAV, FLAC, OGG"
         )
         legend.setObjectName("mutedLabel")

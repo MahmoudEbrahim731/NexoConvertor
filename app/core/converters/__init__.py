@@ -7,8 +7,9 @@ from app.core.matrix import AUDIO_FORMATS, DOC_FORMATS, RASTER_IMAGE_FORMATS, VI
 from app.core.models import FileFormat
 
 _DOC_SET = set(DOC_FORMATS)
+_DOC_INPUT_SET = _DOC_SET | {FileFormat.EPUB}
 _DATA_ONLY = {FileFormat.CSV, FileFormat.XLSX, FileFormat.JSON, FileFormat.XML}
-_RASTER_SET = set(RASTER_IMAGE_FORMATS)
+_RASTER_SET = set(RASTER_IMAGE_FORMATS) | {FileFormat.HEIC, FileFormat.AVIF}
 _VIDEO_SET = set(VIDEO_FORMATS)
 _AUDIO_SET = set(AUDIO_FORMATS)
 
@@ -53,12 +54,15 @@ def get_converter(src_fmt: FileFormat, dst_fmt: FileFormat) -> BaseConverter:
     if src_fmt in _DATA_ONLY:
         return _get_cached("data")
 
+    if src_fmt == FileFormat.SVG:
+        return _get_cached("image")
+
     if src_fmt in _RASTER_SET:
         if dst_fmt in (_DOC_SET - {FileFormat.PDF}):
             return _get_cached("document")
         return _get_cached("image")
 
-    if src_fmt in _DOC_SET:
+    if src_fmt in _DOC_INPUT_SET:
         return _get_cached("document")
 
     raise ConversionError(f"No converter registered for {src_fmt.label} -> {dst_fmt.label}")

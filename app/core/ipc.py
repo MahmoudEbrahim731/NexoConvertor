@@ -3,32 +3,51 @@
 from __future__ import annotations
 
 import json
+import tempfile
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QLockFile, QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 DEFAULT_IPC_SERVER_NAME = "NexoConvertor_SingleInstance_IPC_v1"
+
+
+def acquire_single_instance_lock(lock_name: str = DEFAULT_IPC_SERVER_NAME) -> QLockFile | None:
+    """Atomically elect a single primary instance across simultaneous Explorer multi-select launches."""
+    lock_path = Path(tempfile.gettempdir()) / f"{lock_name}.lock"
+    lock = QLockFile(str(lock_path))
+    lock.setStaleLockTime(0)
+    if lock.tryLock(0):
+        return lock
+    return None
 
 
 def try_send_to_existing_instance(
     paths: list[Path],
     server_name: str = DEFAULT_IPC_SERVER_NAME,
     timeout_ms: int = 500,
+    retries: int = 1,
+    retry_delay_ms: int = 150,
 ) -> bool:
-    """Attempt to forward CLI paths to a running NexoConvertor instance. Returns True if delivered."""
-    sock = QLocalSocket()
-    sock.connectToServer(server_name)
-    if not sock.waitForConnected(timeout_ms):
-        return False
-
+    """Forward CLI paths to a running (or booting) NexoConvertor instance with retry backoff."""
+    attempts = max(1, int(retries))
     payload = json.dumps({"paths": [str(p) for p in paths]}, ensure_ascii=False).encode("utf-8") + b"\n"
-    sock.write(payload)
-    sock.flush()
-    sock.waitForBytesWritten(timeout_ms)
-    sock.waitForReadyRead(timeout_ms)
-    sock.disconnectFromServer()
-    return True
+
+    for attempt in range(attempts):
+        sock = QLocalSocket()
+        sock.connectToServer(server_name)
+        if sock.waitForConnected(timeout_ms):
+            sock.write(payload)
+            sock.flush()
+            sock.waitForBytesWritten(timeout_ms)
+            sock.waitForReadyRead(timeout_ms)
+            sock.disconnectFromServer()
+            return True
+        sock.abort()
+        if attempt + 1 < attempts:
+            time.sleep(max(0.01, retry_delay_ms / 1000.0))
+    return False
 
 
 class SingleInstanceServer(QObject):

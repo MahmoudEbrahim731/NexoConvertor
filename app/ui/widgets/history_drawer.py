@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -12,11 +13,31 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from app.core.models import HistoryEntry
+
+
+class _ElidedFilenameLabel(QLabel):
+    """Single-line middle-elided label so long filenames never clip vertically in History cards."""
+
+    def __init__(self, full_text: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._full_text = full_text
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(20)
+        self._update_elision()
+
+    def _update_elision(self) -> None:
+        avail = max(120, self.width() - 4)
+        self.setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideMiddle, avail))
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._update_elision()
 
 
 class HistoryDrawerWidget(QFrame):
@@ -65,6 +86,7 @@ class HistoryDrawerWidget(QFrame):
 
         self._list = QListWidget()
         self._list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self._list, stretch=1)
 
     def set_entries(self, entries: list[HistoryEntry]) -> None:
@@ -76,13 +98,13 @@ class HistoryDrawerWidget(QFrame):
             item = QListWidgetItem()
             card = QWidget()
             v = QVBoxLayout(card)
-            v.setContentsMargins(6, 4, 6, 4)
-            v.setSpacing(4)
+            v.setContentsMargins(8, 8, 8, 8)
+            v.setSpacing(5)
 
             out_name = Path(entry.output_path).name if entry.output_path else "(output)"
-            top_lbl = QLabel(out_name)
-            top_lbl.setToolTip(entry.output_path)
-            top_lbl.setWordWrap(True)
+            top_lbl = _ElidedFilenameLabel(out_name)
+            top_lbl.setObjectName("queueFileName")
+            top_lbl.setToolTip(f"{out_name}\n{entry.output_path}" if entry.output_path else out_name)
             v.addWidget(top_lbl)
 
             mode_txt = "Merged" if entry.mode == "merge" else "Converted"
@@ -96,16 +118,19 @@ class HistoryDrawerWidget(QFrame):
             actions.setSpacing(6)
             open_file_btn = QPushButton("Open File")
             open_file_btn.setObjectName("rowIconButton")
+            open_file_btn.setFixedHeight(26)
             open_file_btn.clicked.connect(lambda _c=False, p=entry.output_path: self.open_file_requested.emit(p))
             actions.addWidget(open_file_btn)
 
             open_dir_btn = QPushButton("Open Folder")
             open_dir_btn.setObjectName("rowIconButton")
+            open_dir_btn.setFixedHeight(26)
             open_dir_btn.clicked.connect(lambda _c=False, p=entry.output_path: self.open_folder_requested.emit(p))
             actions.addWidget(open_dir_btn)
             actions.addStretch(1)
             v.addLayout(actions)
 
-            item.setSizeHint(card.sizeHint())
+            card_h = max(card.sizeHint().height(), 86)
+            item.setSizeHint(QSize(0, card_h))
             self._list.addItem(item)
             self._list.setItemWidget(item, card)

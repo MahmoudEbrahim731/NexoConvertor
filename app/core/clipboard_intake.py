@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import time
 
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
@@ -80,6 +81,28 @@ def ingest_clipboard_data(
         return [out]
 
     return []
+
+
+def prune_clipboard_staging(
+    staging_dir: Path | None = None,
+    max_age_hours: float = 24.0,
+) -> int:
+    """Delete staged clipboard files older than *max_age_hours* without failing on locked files (FIX-19)."""
+    target_dir = staging_dir or get_clipboard_staging_dir()
+    if not target_dir.is_dir():
+        return 0
+    cutoff = time.time() - max(0.0, max_age_hours) * 3600.0
+    removed = 0
+    for child in target_dir.iterdir():
+        if not child.is_file():
+            continue
+        try:
+            if max_age_hours <= 0.0 or child.stat().st_mtime <= cutoff:
+                child.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def ingest_from_qt_clipboard(staging_dir: Path | None = None) -> list[Path]:

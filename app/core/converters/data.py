@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import gc
 import html as html_lib
 import json
@@ -92,17 +93,69 @@ def _load_xml_datasets(src: Path) -> dict[str, pd.DataFrame]:
     if root is None:
         raise ConversionError(f"'{src.name}' contains no root XML element.")
 
+    def _flatten_xml_node(el: Any, prefix: str, rec: dict[str, str], is_row_root: bool = False) -> None:
+        """Recursively flatten XML attributes and nested children into dot-notation columns (FIX-10)."""
+        if el.attrib:
+            for ak, av in el.attrib.items():
+                if not is_row_root and el.tag == "field" and ak == "name":
+                    continue
+                col = f"{prefix}.@{ak}" if prefix else f"@{ak}"
+                rec[col] = str(av)
+
+        children = list(el)
+        if not children:
+            if prefix:
+                rec[prefix] = (el.text or "").strip() if el.text else ""
+            return
+
+        # Group child elements by tag/field-name to detect repeated sibling tags
+        grouped: dict[str, list[Any]] = {}
+        order: list[str] = []
+        for ch in children:
+            tag_name = ch.get("name") if ch.tag == "field" and ch.get("name") else str(ch.tag)
+            if tag_name not in grouped:
+                grouped[tag_name] = []
+                order.append(tag_name)
+            grouped[tag_name].append(ch)
+
+        def _elem_to_obj(node: Any) -> Any:
+            kids = list(node)
+            if not kids and not node.attrib:
+                return node.text or ""
+            obj: dict[str, Any] = {}
+            for ak, av in node.attrib.items():
+                obj[f"@{ak}"] = av
+            for k in kids:
+                kt = str(k.tag)
+                val = _elem_to_obj(k)
+                if kt in obj:
+                    if not isinstance(obj[kt], list):
+                        obj[kt] = [obj[kt]]
+                    obj[kt].append(val)
+                else:
+                    obj[kt] = val
+            if (node.text or "").strip() and not obj:
+                return node.text.strip()
+            return obj
+
+        for tag_name in order:
+            items = grouped[tag_name]
+            col_key = f"{prefix}.{tag_name}" if prefix else tag_name
+            if len(items) > 1:
+                rec[col_key] = json.dumps([_elem_to_obj(it) for it in items], ensure_ascii=False)
+            else:
+                ch = items[0]
+                if list(ch) or (ch.attrib and not (ch.tag == "field" and set(ch.attrib.keys()) == {"name"})):
+                    _flatten_xml_node(ch, col_key, rec, is_row_root=False)
+                else:
+                    rec[col_key] = ch.text or ""
+
     def _rows_from_container(container: Any) -> pd.DataFrame:
         records: list[dict[str, str]] = []
         for row_el in container:
             rec: dict[str, str] = {}
-            children = list(row_el)
-            if children:
-                for ch in children:
-                    col_name = ch.get("name") if ch.tag == "field" and ch.get("name") else str(ch.tag)
-                    rec[col_name] = ch.text or ""
-            elif row_el.attrib:
-                rec = {str(k): str(v) for k, v in row_el.attrib.items()}
+            if list(row_el) or row_el.attrib:
+                _flatten_xml_node(row_el, "", rec, is_row_root=True)
             else:
                 rec[str(row_el.tag)] = row_el.text or ""
             records.append(rec)
@@ -168,8 +221,22 @@ def load_datasets(src: Path, src_fmt: FileFormat) -> dict[str, pd.DataFrame]:
         text = read_text_lossless(src)
         if not text.strip():
             raise ConversionError(f"'{src.name}' is empty or not a valid CSV file.")
+        # FIX-09: Auto-detect CSV delimiter (, ; \t |) via csv.Sniffer with safe comma fallback
+        delimiter = ","
+        sample = "\n".join(text.splitlines()[:20])[:8192]
+        if sample.strip():
+            try:
+                dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+                if dialect.delimiter in (",", ";", "\t", "|"):
+                    delimiter = dialect.delimiter
+            except csv.Error:
+                first_line = text.splitlines()[0]
+                for cand in (";", "\t", "|"):
+                    if first_line.count(cand) > first_line.count(","):
+                        delimiter = cand
+                        break
         try:
-            df = pd.read_csv(StringIO(text), dtype=str, keep_default_na=False)
+            df = pd.read_csv(StringIO(text), sep=delimiter, dtype=str, keep_default_na=False)
         except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeError, ValueError) as exc:
             raise ConversionError(f"'{src.name}' is empty or malformed CSV.") from exc
         return {src.stem: df}
@@ -209,16 +276,21 @@ def load_datasets(src: Path, src_fmt: FileFormat) -> dict[str, pd.DataFrame]:
 
 
 def _write_xlsx(datasets: dict[str, pd.DataFrame], tmp: Path) -> None:
+    """Write XLSX using sampled column widths and write_only streaming for >20,000-row sheets (FIX-11)."""
     import openpyxl
 
-    wb = openpyxl.Workbook()
+    large_mode = any(len(df) > 20_000 for df in datasets.values())
+    wb = openpyxl.Workbook(write_only=large_mode)
     first = True
     used: set[str] = set()
     for raw_name, df in datasets.items():
         sheet_name = sanitize_excel_sheet_name(raw_name, used)
-        ws = wb.active if first else wb.create_sheet(title=sheet_name)
-        ws.title = sheet_name
-        first = False
+        if large_mode:
+            ws = wb.create_sheet(title=sheet_name)
+        else:
+            ws = wb.active if first else wb.create_sheet(title=sheet_name)
+            ws.title = sheet_name
+            first = False
 
         headers = [str(c) for c in df.columns]
         if headers:
@@ -226,12 +298,14 @@ def _write_xlsx(datasets: dict[str, pd.DataFrame], tmp: Path) -> None:
         for row in df.itertuples(index=False, name=None):
             ws.append(["" if v is None else str(v) for v in row])
 
-        for col_idx, col_name in enumerate(headers, start=1):
-            max_len = len(col_name)
-            for r_val in df.iloc[:, col_idx - 1].tolist():
-                max_len = max(max_len, len(str(r_val)))
-            col_letter = openpyxl.utils.get_column_letter(col_idx)
-            ws.column_dimensions[col_letter].width = min(max(max_len + 4, 10), 60)
+        if not large_mode:
+            sample_df = df.iloc[:1000]
+            for col_idx, col_name in enumerate(headers, start=1):
+                max_len = len(col_name)
+                for r_val in sample_df.iloc[:, col_idx - 1].tolist():
+                    max_len = max(max_len, len(str(r_val)))
+                col_letter = openpyxl.utils.get_column_letter(col_idx)
+                ws.column_dimensions[col_letter].width = min(max(max_len + 4, 10), 60)
 
     wb.save(str(tmp))
 
@@ -299,8 +373,9 @@ def datasets_to_html(datasets: dict[str, pd.DataFrame], title: str = "") -> str:
         "<style>"
         "body { font-family: 'Segoe UI', Tahoma, Arial, sans-serif; font-size: 10.5pt; color: #111318; margin: 20px; }"
         "h2 { font-family: 'Segoe UI', Tahoma, Arial, sans-serif; color: #111318; }"
-        "table { border-collapse: collapse; width: 100%; margin: 10px 0; }"
-        "th, td { border: 1px solid #8A8F99; padding: 6px 8px; }"
+        "table { border-collapse: collapse; width: 100%; margin: 10px 0; table-layout: fixed; word-wrap: break-word; }"
+        "th, td { border: 1px solid #8A8F99; padding: 6px 8px; text-align: start; }"
+        "table[dir=\"rtl\"] th, table[dir=\"rtl\"] td { text-align: right; }"
         "th { background: #ECEEF2; font-weight: bold; }"
         "</style></head><body>\n"
         + "\n".join(parts)
@@ -327,13 +402,28 @@ def write_datasets(
                 else next(iter(datasets.values()))
             )
             enc = "utf-8-sig" if options.csv_utf8_bom else "utf-8"
-            combined.to_csv(tmp, index=False, encoding=enc, lineterminator="\n")
+            sep = options.csv_delimiter if options.csv_delimiter in (",", ";", "\t", "|") else ","
+            combined.to_csv(tmp, index=False, sep=sep, encoding=enc, lineterminator="\n")
         elif dst_fmt == FileFormat.JSON:
-            if len(datasets) == 1:
-                payload: Any = next(iter(datasets.values())).to_dict(orient="records")
+            json_fmt = (options.json_format or "pretty").lower()
+            if json_fmt == "jsonl":
+                lines_out: list[str] = []
+                for name, df in datasets.items():
+                    for rec in df.to_dict(orient="records"):
+                        if len(datasets) > 1:
+                            rec = {"_sheet": name, **rec}
+                        lines_out.append(json.dumps(rec, ensure_ascii=False))
+                tmp.write_text("\n".join(lines_out) + ("\n" if lines_out else ""), encoding="utf-8", newline="\n")
             else:
-                payload = {name: df.to_dict(orient="records") for name, df in datasets.items()}
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+                if len(datasets) == 1:
+                    payload: Any = next(iter(datasets.values())).to_dict(orient="records")
+                else:
+                    payload = {name: df.to_dict(orient="records") for name, df in datasets.items()}
+                if json_fmt == "minified":
+                    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                else:
+                    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+                tmp.write_text(serialized + "\n", encoding="utf-8", newline="\n")
         elif dst_fmt == FileFormat.XML:
             _write_xml(datasets, tmp)
         elif dst_fmt == FileFormat.MD:

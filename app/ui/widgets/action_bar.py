@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QComboBox,
     QFrame,
@@ -22,28 +23,83 @@ from PySide6.QtWidgets import (
 from app.core.models import ExecutionMode, FileFormat
 from app.core.settings import Preset
 
+_PRESET_PLACEHOLDER = "Quick Presets..."
+_PRESET_RESET_LABEL = "None — Reset to Defaults"
+
+
+class _PresetComboBox(QComboBox):
+    """QComboBox with untruncated popup width and dynamic 'None — Reset to Defaults' item 0."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.view().setTextElideMode(Qt.TextElideMode.ElideNone)
+
+    def sync_popup_width(self) -> None:
+        fm = self.fontMetrics()
+        labels = [_PRESET_PLACEHOLDER, _PRESET_RESET_LABEL]
+        for i in range(self.count()):
+            labels.append(self.itemText(i))
+        max_w = max((fm.horizontalAdvance(lbl) for lbl in labels), default=180) + 48
+        self.view().setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.view().setMinimumWidth(max(max_w, self.width()))
+
+    def showPopup(self) -> None:
+        if self.count() > 0:
+            self.setItemText(0, _PRESET_RESET_LABEL if self.currentIndex() > 0 else _PRESET_PLACEHOLDER)
+        self.sync_popup_width()
+        super().showPopup()
+
+    def hidePopup(self) -> None:
+        super().hidePopup()
+        if self.count() > 0 and self.currentIndex() == 0:
+            self.setItemText(0, _PRESET_PLACEHOLDER)
+
 
 class ActionBarWidget(QFrame):
     """Minimal 2-row action bar: Segmented Mode + Format + Presets + Options + Output + Convert."""
 
     mode_changed = Signal(object)
+    format_changed = Signal()
     preset_selected = Signal(object)
+    preset_cleared = Signal()
     options_clicked = Signal()
     browse_output_clicked = Signal()
     convert_clicked = Signal()
     cancel_clicked = Signal()
     open_file_clicked = Signal()
     open_folder_clicked = Signal()
+    retry_failed_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("bottomActionBar")
         self._targets: list[FileFormat] = []
         self._output_dir: Path | None = None
+        self._missing_engine_cmd: str = ""
+        self._active_preset: Preset | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 12, 20, 14)
         root.setSpacing(10)
+
+        # UX-07: Proactive inline missing-engine pill with 1-click Copy Install Command
+        self._engine_pill = QFrame()
+        self._engine_pill.setObjectName("missingEnginePill")
+        self._engine_pill.setVisible(False)
+        eng_layout = QHBoxLayout(self._engine_pill)
+        eng_layout.setContentsMargins(14, 5, 10, 5)
+        eng_layout.setSpacing(8)
+        self._engine_pill_lbl = QLabel("")
+        self._engine_pill_lbl.setWordWrap(True)
+        eng_layout.addWidget(self._engine_pill_lbl, stretch=1)
+        self._copy_install_btn = QPushButton("Copy Install Command")
+        self._copy_install_btn.setObjectName("bannerPillButton")
+        self._copy_install_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._copy_install_btn.setFixedHeight(26)
+        self._copy_install_btn.clicked.connect(self._copy_missing_engine_cmd)
+        eng_layout.addWidget(self._copy_install_btn)
+        root.addWidget(self._engine_pill)
 
         # Post-conversion Pill Fidelity Report Badge (hidden until completion)
         self._banner = QFrame()
@@ -58,6 +114,14 @@ class ActionBarWidget(QFrame):
         self._banner_label.setWordWrap(True)
         banner_layout.addWidget(self._banner_label, stretch=1)
 
+        self._retry_failed_btn = QPushButton("Retry Failed")
+        self._retry_failed_btn.setObjectName("bannerPillButton")
+        self._retry_failed_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._retry_failed_btn.setFixedHeight(26)
+        self._retry_failed_btn.setVisible(False)
+        self._retry_failed_btn.clicked.connect(self.retry_failed_clicked.emit)
+        banner_layout.addWidget(self._retry_failed_btn)
+
         self._open_file_btn = QPushButton("Open File")
         self._open_file_btn.setObjectName("bannerPillButton")
         self._open_file_btn.setFixedHeight(26)
@@ -69,6 +133,16 @@ class ActionBarWidget(QFrame):
         self._open_folder_btn.setFixedHeight(26)
         self._open_folder_btn.clicked.connect(self.open_folder_clicked.emit)
         banner_layout.addWidget(self._open_folder_btn)
+
+        self._dismiss_banner_btn = QPushButton("×")
+        self._dismiss_banner_btn.setObjectName("bannerDismissButton")
+        self._dismiss_banner_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._dismiss_banner_btn.setAutoDefault(False)
+        self._dismiss_banner_btn.setDefault(False)
+        self._dismiss_banner_btn.setToolTip("Dismiss")
+        self._dismiss_banner_btn.setFixedSize(26, 26)
+        self._dismiss_banner_btn.clicked.connect(self.hide_banner)
+        banner_layout.addWidget(self._dismiss_banner_btn)
         root.addWidget(self._banner)
 
         # Row 1: Segmented Mode Control + Target Format + Presets + Contextual Options button
@@ -95,7 +169,11 @@ class ActionBarWidget(QFrame):
         self._separate_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._separate_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self._separate_btn.setFixedHeight(30)
-        self._separate_btn.setMinimumWidth(bold_fm.horizontalAdvance(self._separate_btn.text()) + 40)
+        sep_w = max(
+            self._separate_btn.fontMetrics().horizontalAdvance(self._separate_btn.text()),
+            bold_fm.horizontalAdvance(self._separate_btn.text()),
+        )
+        self._separate_btn.setMinimumWidth(sep_w + 52)
 
         self._merge_btn = QPushButton("Merge into Single File")
         self._merge_btn.setObjectName("modeSegment")
@@ -103,7 +181,11 @@ class ActionBarWidget(QFrame):
         self._merge_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._merge_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self._merge_btn.setFixedHeight(30)
-        self._merge_btn.setMinimumWidth(bold_fm.horizontalAdvance(self._merge_btn.text()) + 40)
+        merge_w = max(
+            self._merge_btn.fontMetrics().horizontalAdvance(self._merge_btn.text()),
+            bold_fm.horizontalAdvance(self._merge_btn.text()),
+        )
+        self._merge_btn.setMinimumWidth(merge_w + 52)
 
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
@@ -122,14 +204,31 @@ class ActionBarWidget(QFrame):
         row1.addWidget(fmt_lbl)
 
         self._format_combo = QComboBox()
+        self._format_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._format_combo.setMinimumWidth(136)
         self._format_combo.setFixedHeight(36)
+        self._format_combo.activated.connect(lambda _idx: self.format_changed.emit())
         row1.addWidget(self._format_combo)
+
+        # UX-03: Inline editable Merged Output Filename (visible ONLY in Merge mode)
+        self._merged_name_lbl = QLabel("Name:")
+        self._merged_name_lbl.setObjectName("mutedLabel")
+        self._merged_name_lbl.setVisible(False)
+        row1.addWidget(self._merged_name_lbl)
+
+        self._merged_name_edit = QLineEdit()
+        self._merged_name_edit.setFixedHeight(36)
+        self._merged_name_edit.setMinimumWidth(148)
+        self._merged_name_edit.setMaximumWidth(210)
+        self._merged_name_edit.setPlaceholderText("merged_output")
+        self._merged_name_edit.setToolTip("Custom filename for merged output (extension added automatically)")
+        self._merged_name_edit.setVisible(False)
+        row1.addWidget(self._merged_name_edit)
 
         row1.addStretch(1)
 
-        self._preset_combo = QComboBox()
-        self._preset_combo.setMinimumWidth(178)
+        self._preset_combo = _PresetComboBox()
+        self._preset_combo.setMinimumWidth(182)
         self._preset_combo.setFixedHeight(36)
         self._preset_combo.activated.connect(self._on_preset_activated)
         row1.addWidget(self._preset_combo)
@@ -180,34 +279,88 @@ class ActionBarWidget(QFrame):
         root.addLayout(row2)
 
     def _on_mode_clicked(self, mode: ExecutionMode) -> None:
-        self._convert_btn.setText("Merge & Convert" if mode == ExecutionMode.MERGE else "Convert")
+        is_merge = mode == ExecutionMode.MERGE
+        self._convert_btn.setText("Merge & Convert" if is_merge else "Convert")
+        self._merged_name_lbl.setVisible(is_merge)
+        self._merged_name_edit.setVisible(is_merge)
         self.mode_changed.emit(mode)
 
+    def _copy_missing_engine_cmd(self) -> None:
+        if not self._missing_engine_cmd:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._missing_engine_cmd)
+        self._copy_install_btn.setText("Copied!")
+        QTimer.singleShot(1800, lambda: self._copy_install_btn.setText("Copy Install Command"))
+
+    def show_missing_engine(self, message: str, install_cmd: str) -> None:
+        self._missing_engine_cmd = install_cmd
+        self._engine_pill_lbl.setText(message)
+        self._copy_install_btn.setText("Copy Install Command")
+        self._engine_pill.setVisible(True)
+
+    def hide_missing_engine(self) -> None:
+        self._engine_pill.setVisible(False)
+
+    def merged_filename(self) -> str:
+        return self._merged_name_edit.text().strip()
+
+    def set_merged_filename(self, stem: str) -> None:
+        self._merged_name_edit.setText(stem.strip())
+
     def _on_preset_activated(self, index: int) -> None:
+        if index == 0:
+            self._preset_combo.setItemText(0, _PRESET_PLACEHOLDER)
+            if self._active_preset is not None:
+                self._active_preset = None
+                self.preset_cleared.emit()
+            return
         data = self._preset_combo.itemData(index)
         if isinstance(data, Preset):
+            self._active_preset = data
             self.preset_selected.emit(data)
+
+    def clear_preset_selection_silently(self) -> None:
+        """Reset Quick Presets combo back to index 0 without wiping manual user edits."""
+        if self._active_preset is None and self._preset_combo.currentIndex() == 0:
+            return
+        self._active_preset = None
+        self._preset_combo.blockSignals(True)
+        if self._preset_combo.count() > 0:
+            self._preset_combo.setItemText(0, _PRESET_PLACEHOLDER)
             self._preset_combo.setCurrentIndex(0)
+        self._preset_combo.blockSignals(False)
 
     def set_presets(self, presets: list[Preset]) -> None:
+        active_name = self._active_preset.name if self._active_preset is not None else None
         self._preset_combo.blockSignals(True)
         self._preset_combo.clear()
-        self._preset_combo.addItem("Quick Presets...", None)
-        for p in presets:
+        self._preset_combo.addItem(_PRESET_PLACEHOLDER, None)
+        restore_idx = 0
+        for idx, p in enumerate(presets, start=1):
             self._preset_combo.addItem(p.name, p)
-        self._preset_combo.setCurrentIndex(0)
+            if active_name and p.name == active_name:
+                restore_idx = idx
+        self._preset_combo.setCurrentIndex(restore_idx)
+        if restore_idx == 0:
+            self._active_preset = None
         self._preset_combo.blockSignals(False)
+        self._preset_combo.sync_popup_width()
 
     @property
     def mode(self) -> ExecutionMode:
         return ExecutionMode.MERGE if self._merge_btn.isChecked() else ExecutionMode.SEPARATE
 
     def set_mode(self, mode: ExecutionMode) -> None:
-        if mode == ExecutionMode.MERGE:
+        is_merge = mode == ExecutionMode.MERGE
+        if is_merge:
             self._merge_btn.setChecked(True)
         else:
             self._separate_btn.setChecked(True)
-        self._convert_btn.setText("Merge & Convert" if mode == ExecutionMode.MERGE else "Convert")
+        self._convert_btn.setText("Merge & Convert" if is_merge else "Convert")
+        self._merged_name_lbl.setVisible(is_merge)
+        self._merged_name_edit.setVisible(is_merge)
 
     def set_options_indicator(self, has_custom: bool) -> None:
         self._options_btn.setText("Options •" if has_custom else "Options")
@@ -264,12 +417,19 @@ class ActionBarWidget(QFrame):
         self._cancel_btn.setVisible(running)
         self._cancel_btn.setEnabled(running)
 
-    def show_banner(self, message: str, state: str = "success", show_open_buttons: bool = True) -> None:
+    def show_banner(
+        self,
+        message: str,
+        state: str = "success",
+        show_open_buttons: bool = True,
+        show_retry: bool = False,
+    ) -> None:
         self._banner.setProperty("state", state)
         self._banner.style().unpolish(self._banner)
         self._banner.style().polish(self)
         self._banner.style().polish(self._banner)
         self._banner_label.setText(message)
+        self._retry_failed_btn.setVisible(show_retry)
         self._open_file_btn.setVisible(show_open_buttons)
         self._open_folder_btn.setVisible(show_open_buttons)
         self._banner.setVisible(True)

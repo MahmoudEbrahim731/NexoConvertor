@@ -4,10 +4,25 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QThread
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QKeySequence, QPainter, QPixmap, QShowEvent
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThread, QThreadPool, Signal
+import shiboken6
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QColor,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDropEvent,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPixmap,
+    QResizeEvent,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -27,10 +42,10 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import APP_NAME, get_appdata_dir, get_asset_path
-from app.core.clipboard_intake import ingest_from_qt_clipboard
+from app.core.clipboard_intake import ingest_from_qt_clipboard, prune_clipboard_staging
 from app.core.ffmpeg_locator import get_ffmpeg_status
 from app.core.history import HistoryStore
-from app.core.matrix import get_valid_merge_targets, get_valid_single_targets, requires_ffmpeg
+from app.core.matrix import RASTER_IMAGE_FORMATS, get_valid_merge_targets, get_valid_single_targets, requires_ffmpeg
 from app.core.models import (
     BatchSummary,
     ConversionJob,
@@ -39,7 +54,7 @@ from app.core.models import (
     ExecutionMode,
     FileFormat,
 )
-from app.core.ocr_engine import get_ocr_status
+from app.core.ocr_engine import TESSERACT_INSTALL_CMD, get_ocr_status
 from app.core.settings import AppSettings, Preset, PresetStore, SettingsStore
 from app.core.watch_folder import WatchFolderService
 from app.core.win_integration import (
@@ -80,6 +95,30 @@ def reveal_in_explorer(path: Path) -> None:
             os.startfile(str(path.resolve()))  # type: ignore[attr-defined]
 
 
+class _UpdateCheckBridge(QObject):
+    """Signal bridge delivering opt-in manual update check results to the Qt GUI thread."""
+
+    finished = Signal(str, str, str)
+
+
+class _ManualUpdateCheckRunnable(QRunnable):
+    """Runs opt-in GitHub Releases check off the GUI thread ONLY when user clicks Check for Updates."""
+
+    def __init__(self, bridge: _UpdateCheckBridge) -> None:
+        super().__init__()
+        self._bridge = bridge
+
+    def run(self) -> None:
+        from app.core.updater import check_latest_release
+
+        res = check_latest_release()
+        if shiboken6.isValid(self._bridge):
+            try:
+                self._bridge.finished.emit(res.status, res.message, res.release_url)
+            except RuntimeError:
+                pass
+
+
 class MainWindow(QMainWindow):
     """Minimal Classic-Modern desktop shell with Progressive Disclosure drawers & Windows integration."""
 
@@ -103,9 +142,12 @@ class MainWindow(QMainWindow):
         self._watch_threads: list[tuple[QThread, ConversionWorker]] = []
         self._last_output_path: Path | None = None
         self._force_quit = False
+        self._applying_preset = False
         self._tray: QSystemTrayIcon | None = None
         self._tray_watch_action: QAction | None = None
         self._hotkey_filter: GlobalHotkeyFilter | None = None
+        self._update_bridge = _UpdateCheckBridge(self)
+        self._update_bridge.finished.connect(self._on_update_check_finished)
 
         self.watch_service = WatchFolderService(parent=self)
         self.watch_service.file_ready.connect(self._on_watch_file_ready)
@@ -114,6 +156,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.resize(1040, 680)
         self.setMinimumSize(860, 560)
+        self.setAcceptDrops(True)
+
+        # FIX-19: Prune stale clipboard staging files (>24h old) on startup
+        prune_clipboard_staging(max_age_hours=24.0)
 
         ico_path = get_asset_path("logo.ico")
         if ico_path.is_file():
@@ -124,6 +170,8 @@ class MainWindow(QMainWindow):
         self._refresh_presets()
         self._refresh_history_drawer()
         self._sync_settings_ui()
+        # Default Output Folder takes priority; otherwise fall back to Remember Last Output Folder
+        self._apply_configured_output_dir()
         self.apply_theme(self._theme, persist=False)
 
         if enable_tray:
@@ -259,9 +307,23 @@ class MainWindow(QMainWindow):
         outer.addWidget(self.action_bar)
 
         self.options_popover = OptionsPopoverDialog(self)
-        self.options_popover.options_changed.connect(
-            lambda: self.action_bar.set_options_indicator(self.options_popover.has_custom_options())
-        )
+        self.options_popover.options_changed.connect(self._on_options_changed)
+
+        # UX-04: Full-window frosted drag-and-drop overlay when dragging over populated window
+        self._drop_overlay = QFrame(central)
+        self._drop_overlay.setObjectName("dropOverlay")
+        self._drop_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        ov_layout = QVBoxLayout(self._drop_overlay)
+        ov_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ov_title = QLabel("Drop to add to queue")
+        ov_title.setObjectName("dropOverlayTitle")
+        ov_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ov_sub = QLabel("Files and folders will be appended to your current batch")
+        ov_sub.setObjectName("mutedLabel")
+        ov_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ov_layout.addWidget(ov_title)
+        ov_layout.addWidget(ov_sub)
+        self._drop_overlay.setVisible(False)
 
         # Signal wiring
         self.drop_zone.paths_dropped.connect(self.add_files_to_queue)
@@ -272,7 +334,9 @@ class MainWindow(QMainWindow):
         self.queue_panel.add_folder_clicked.connect(self._browse_folder)
         self.queue_panel.external_paths_dropped.connect(self.add_files_to_queue)
         self.queue_panel.queue_changed.connect(self._on_queue_changed)
+        self.queue_panel.queue_cleared.connect(self.action_bar.hide_banner)
         self.queue_panel.preview_requested.connect(self._open_preview)
+        self.queue_panel.reveal_output_requested.connect(reveal_in_explorer)
         self.queue_panel.pdf_page_range_changed.connect(self.options_popover.set_page_range)
 
         self.history_drawer.open_file_requested.connect(lambda p: open_path_in_os(Path(p)))
@@ -286,19 +350,26 @@ class MainWindow(QMainWindow):
         self.settings_drawer.context_menu_toggled.connect(self._on_context_menu_toggled)
         self.settings_drawer.minimize_to_tray_toggled.connect(self._on_tray_setting_changed)
         self.settings_drawer.hotkey_toggled.connect(self._on_hotkey_setting_changed)
+        self.settings_drawer.default_output_folder_changed.connect(self._on_default_output_folder_changed)
+        self.settings_drawer.remember_output_toggled.connect(self._on_remember_output_changed)
         self.settings_drawer.max_workers_changed.connect(self._on_max_workers_changed)
+        self.settings_drawer.naming_pattern_changed.connect(self._on_naming_pattern_changed)
         self.settings_drawer.save_preset_requested.connect(self._save_custom_preset)
+        self.settings_drawer.check_updates_requested.connect(self._on_check_updates_clicked)
         self.settings_drawer.open_appdata_requested.connect(lambda: reveal_in_explorer(get_appdata_dir()))
         self.settings_drawer.close_requested.connect(lambda: self._settings_btn.setChecked(False))
 
-        self.action_bar.mode_changed.connect(lambda _m: self._refresh_target_formats())
+        self.action_bar.mode_changed.connect(self._on_user_mode_changed)
+        self.action_bar.format_changed.connect(self._on_user_format_changed)
         self.action_bar.preset_selected.connect(self.apply_preset)
+        self.action_bar.preset_cleared.connect(self._on_preset_cleared)
         self.action_bar.options_clicked.connect(self._open_options_popover)
         self.action_bar.browse_output_clicked.connect(self._browse_output_dir)
         self.action_bar.convert_clicked.connect(self.start_conversion)
         self.action_bar.cancel_clicked.connect(self.cancel_conversion)
         self.action_bar.open_file_clicked.connect(self._open_last_output_file)
         self.action_bar.open_folder_clicked.connect(self._open_last_output_folder)
+        self.action_bar.retry_failed_clicked.connect(self._retry_failed_items)
 
     def _setup_shortcuts(self) -> None:
         shortcuts = [
@@ -354,27 +425,78 @@ class MainWindow(QMainWindow):
     def _refresh_presets(self) -> None:
         self.action_bar.set_presets(self._preset_store.all_presets())
 
-    def apply_preset(self, preset: Preset) -> None:
-        mode = ExecutionMode.MERGE if preset.mode == "merge" else ExecutionMode.SEPARATE
-        self.action_bar.set_mode(mode)
-        self.options_popover.apply_preset_values(
-            quality_preset=preset.quality_preset,
-            resize_enabled=preset.resize_enabled,
-            resize_unit=preset.resize_unit,
-            resize_width=preset.resize_width,
-            resize_height=preset.resize_height,
-            resize_percent=preset.resize_percent,
-            lock_aspect_ratio=preset.lock_aspect_ratio,
-            video_resolution=preset.video_resolution,
-            auto_ocr=preset.auto_ocr,
-            force_ocr=preset.force_ocr,
-            ocr_language=preset.ocr_language,
-            include_source_headers=preset.include_source_headers,
-        )
+    def _on_options_changed(self) -> None:
+        self.action_bar.set_options_indicator(self.options_popover.has_custom_options())
+        if not self._applying_preset:
+            self.action_bar.clear_preset_selection_silently()
+
+    def _on_user_mode_changed(self, _mode: ExecutionMode) -> None:
+        if not self._applying_preset:
+            self.action_bar.clear_preset_selection_silently()
         self._refresh_target_formats()
-        target_fmt = FileFormat.from_path(f"file.{preset.target_format}")
-        if target_fmt is not None:
-            self.action_bar.select_target(target_fmt)
+
+    def _on_user_format_changed(self) -> None:
+        if not self._applying_preset:
+            self.action_bar.clear_preset_selection_silently()
+        self._check_proactive_missing_engines(self.queue_panel.formats(), self.action_bar.selected_target())
+
+    def _on_preset_cleared(self) -> None:
+        """Reset options, mode, and naming pattern back to clean defaults when preset is cleared."""
+        self._applying_preset = True
+        try:
+            self.options_popover.reset_defaults()
+            self.action_bar.set_mode(ExecutionMode.SEPARATE)
+            if self._settings.output_naming_pattern != "{name}":
+                self._settings.output_naming_pattern = "{name}"
+                self._settings_store.save(self._settings)
+            self._refresh_target_formats()
+        finally:
+            self._applying_preset = False
+
+    def apply_preset(self, preset: Preset) -> None:
+        self._applying_preset = True
+        try:
+            mode = ExecutionMode.MERGE if preset.mode == "merge" else ExecutionMode.SEPARATE
+            self.action_bar.set_mode(mode)
+            self.options_popover.apply_preset_values(
+                quality_preset=preset.quality_preset,
+                resize_enabled=preset.resize_enabled,
+                resize_unit=preset.resize_unit,
+                resize_width=preset.resize_width,
+                resize_height=preset.resize_height,
+                resize_percent=preset.resize_percent,
+                lock_aspect_ratio=preset.lock_aspect_ratio,
+                video_resolution=preset.video_resolution,
+                auto_ocr=preset.auto_ocr,
+                force_ocr=preset.force_ocr,
+                ocr_language=preset.ocr_language,
+                include_source_headers=preset.include_source_headers,
+                pdf_split_mode=preset.pdf_split_mode,
+                pdf_split_every_n=preset.pdf_split_every_n,
+                pdf_split_ranges=preset.pdf_split_ranges,
+                pdf_rotate_degrees=preset.pdf_rotate_degrees,
+                pdf_searchable_ocr=preset.pdf_searchable_ocr,
+                pdf_target_dpi=preset.pdf_target_dpi,
+                pdf_grayscale=preset.pdf_grayscale,
+                pdf_strip_metadata=preset.pdf_strip_metadata,
+                pdf_watermark_text=preset.pdf_watermark_text,
+                pdf_add_page_numbers=preset.pdf_add_page_numbers,
+                image_strip_exif=preset.image_strip_exif,
+                image_quality_override=preset.image_quality_override,
+                png_quantize_8bit=preset.png_quantize_8bit,
+                csv_delimiter=preset.csv_delimiter,
+                csv_utf8_bom=preset.csv_utf8_bom,
+                json_format=preset.json_format,
+            )
+            if preset.output_naming_pattern:
+                self._settings.output_naming_pattern = preset.output_naming_pattern
+                self._settings_store.save(self._settings)
+            self._refresh_target_formats()
+            target_fmt = FileFormat.from_path(f"file.{preset.target_format}")
+            if target_fmt is not None:
+                self.action_bar.select_target(target_fmt)
+        finally:
+            self._applying_preset = False
 
     def _save_custom_preset(self, name: str) -> None:
         opts = self.options_popover.build_options(max_workers=self._settings.max_workers)
@@ -395,6 +517,24 @@ class MainWindow(QMainWindow):
             force_ocr=opts.force_ocr,
             ocr_language=opts.ocr_language,
             include_source_headers=opts.include_source_headers,
+            pdf_split_mode=opts.pdf_split_mode,
+            pdf_split_every_n=opts.pdf_split_every_n,
+            pdf_split_ranges=opts.pdf_split_ranges,
+            pdf_rotate_degrees=opts.pdf_rotate_degrees,
+            pdf_searchable_ocr=opts.pdf_searchable_ocr,
+            pdf_target_dpi=opts.pdf_target_dpi,
+            pdf_grayscale=opts.pdf_grayscale,
+            pdf_strip_metadata=opts.pdf_strip_metadata,
+            pdf_watermark_text=opts.pdf_watermark_text,
+            pdf_add_page_numbers=opts.pdf_add_page_numbers,
+            pdf_remove_password=opts.pdf_remove_password,
+            image_strip_exif=opts.image_strip_exif,
+            image_quality_override=opts.image_quality_override,
+            png_quantize_8bit=opts.png_quantize_8bit,
+            csv_delimiter=opts.csv_delimiter,
+            csv_utf8_bom=opts.csv_utf8_bom,
+            json_format=opts.json_format,
+            output_naming_pattern=self._settings.output_naming_pattern,
         )
         try:
             self._preset_store.save_custom(preset)
@@ -431,6 +571,38 @@ class MainWindow(QMainWindow):
         if persist:
             self._settings.theme = mode.value
             self._settings_store.save(self._settings)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_drop_overlay") and self.centralWidget() is not None:
+            self._drop_overlay.setGeometry(self.centralWidget().rect().adjusted(16, 16, -16, -16))
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            if self.queue_panel.items and hasattr(self, "_drop_overlay"):
+                self._drop_overlay.setGeometry(self.centralWidget().rect().adjusted(16, 16, -16, -16))
+                self._drop_overlay.raise_()
+                self._drop_overlay.setVisible(True)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        if hasattr(self, "_drop_overlay"):
+            self._drop_overlay.setVisible(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if hasattr(self, "_drop_overlay"):
+            self._drop_overlay.setVisible(False)
+        if event.mimeData().hasUrls():
+            raw_paths = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
+            expanded = expand_dropped_paths(raw_paths)
+            if expanded:
+                self.add_files_to_queue(expanded)
+                event.acceptProposedAction()
+                return
+        event.ignore()
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
@@ -471,10 +643,44 @@ class MainWindow(QMainWindow):
         start_dir = str(self.action_bar.output_dir) if self.action_bar.output_dir else ""
         folder = QFileDialog.getExistingDirectory(self, "Select Output Folder", start_dir)
         if folder:
-            self.action_bar.set_output_dir(Path(folder))
+            chosen = Path(folder)
+            self.action_bar.set_output_dir(chosen)
+            if self._settings.remember_output_dir:
+                self._settings.last_output_dir = str(chosen)
+                self._settings_store.save(self._settings)
+
+    def _apply_configured_output_dir(self) -> None:
+        """Apply Default Output Folder (if set & exists) or Remember Last Output Folder, else None."""
+        default_dir = (self._settings.default_output_folder or "").strip()
+        if default_dir:
+            p = Path(default_dir)
+            if p.is_dir():
+                self.action_bar.set_output_dir(p)
+                return
+        if self._settings.remember_output_dir and self._settings.last_output_dir:
+            last_dir = Path(self._settings.last_output_dir)
+            if last_dir.is_dir():
+                self.action_bar.set_output_dir(last_dir)
+                return
+        self.action_bar.set_output_dir(None)
+
+    def _on_default_output_folder_changed(self, folder: str) -> None:
+        cleaned = folder.strip()
+        self._settings.default_output_folder = cleaned
+        self._settings_store.save(self._settings)
+        self._apply_configured_output_dir()
+
+    def _on_remember_output_changed(self, enabled: bool) -> None:
+        self._settings.remember_output_dir = enabled
+        if enabled and self.action_bar.output_dir is not None:
+            self._settings.last_output_dir = str(self.action_bar.output_dir)
+        elif not enabled:
+            self._settings.last_output_dir = ""
+        self._settings_store.save(self._settings)
 
     def add_files_to_queue(self, paths: list[Path]) -> None:
-        added = self.queue_panel.add_paths(paths)
+        expanded = expand_dropped_paths(paths) if any(p.is_dir() for p in paths) else paths
+        added = self.queue_panel.add_paths(expanded)
         if added > 0:
             self.action_bar.hide_banner()
             if self.action_bar.output_dir is None and self.queue_panel.items:
@@ -483,6 +689,8 @@ class MainWindow(QMainWindow):
     def _on_queue_changed(self) -> None:
         formats = self.queue_panel.formats()
         has_files = len(formats) > 0
+        if not has_files:
+            self.action_bar.hide_banner()
         self._center_stack.setCurrentIndex(1 if has_files else 0)
         self.options_popover.update_context(formats, self.action_bar.mode)
         self._refresh_target_formats()
@@ -501,11 +709,44 @@ class MainWindow(QMainWindow):
             targets = get_valid_single_targets(formats, include_same_format=True)
             same_fmt = unique[0] if len(unique) == 1 else None
         self.action_bar.set_available_targets(targets, has_files=True, same_format=same_fmt)
+        self._check_proactive_missing_engines(formats, self.action_bar.selected_target())
+
+    def _check_proactive_missing_engines(self, formats: list[FileFormat], target: FileFormat | None) -> None:
+        """UX-07: Surface inline missing-engine pill with 1-click Copy Install Command when needed."""
+        if not formats or target is None:
+            self.action_bar.hide_missing_engine()
+            return
+        if requires_ffmpeg(formats, target, self.action_bar.mode):
+            ff_ok, _ = get_ffmpeg_status()
+            if not ff_ok:
+                self.action_bar.show_missing_engine(
+                    "FFmpeg not detected — required for video/audio conversion.",
+                    "winget install --id Gyan.FFmpeg -e --accept-package-agreements --accept-source-agreements",
+                )
+                return
+        has_img = any(f in RASTER_IMAGE_FORMATS or f in (FileFormat.HEIC, FileFormat.AVIF) for f in formats)
+        if has_img and target in (FileFormat.MD, FileFormat.TXT, FileFormat.DOCX, FileFormat.HTML, FileFormat.RTF):
+            ocr_ok, _ = get_ocr_status()
+            if not ocr_ok:
+                self.action_bar.show_missing_engine(
+                    "Tesseract OCR not detected — required for image-to-text extraction.",
+                    TESSERACT_INSTALL_CMD,
+                )
+                return
+        self.action_bar.hide_missing_engine()
 
     def _open_preview(self, path: Path) -> None:
-        dlg = QuickPreviewDialog(path, parent=self)
+        cur_item = next((it for it in self.queue_panel.items if it.source_path == path.resolve()), None)
+        dlg = QuickPreviewDialog(
+            path,
+            parent=self,
+            initial_page_range=cur_item.page_range if cur_item else "",
+            initial_rotations=cur_item.page_rotations if cur_item else None,
+        )
         apply_windows_titlebar_theme(int(dlg.winId()), self._theme == ThemeMode.DARK)
         dlg.exec()
+        if dlg.pdf_was_edited():
+            self.queue_panel.set_item_page_edits(path, dlg.selected_page_range(), dlg.page_rotations())
 
     def _prompt_encrypted_pdf_passwords(self, paths: list[Path]) -> dict[str, str] | None:
         """Prompt in-memory for any password-protected PDFs; returns None if user cancels."""
@@ -557,12 +798,16 @@ class MainWindow(QMainWindow):
             return
 
         opts = self.options_popover.build_options(max_workers=self._settings.max_workers)
+        opts.per_file_page_ranges = self.queue_panel.per_file_page_ranges()
+        opts.pdf_page_rotations = self.queue_panel.per_file_page_rotations()
+        opts.output_naming_pattern = self._settings.output_naming_pattern or "{name}"
         if not opts.page_range:
             opts.page_range = self.queue_panel.first_inline_page_range()
         opts.pdf_passwords = passwords
 
         out_dir = self.action_bar.output_dir or paths[0].parent
-        merged_stem = f"{paths[0].stem}_merged" if len(paths) > 1 else paths[0].stem
+        custom_merged = self.action_bar.merged_filename() if mode == ExecutionMode.MERGE else ""
+        merged_stem = custom_merged or (f"{paths[0].stem}_merged" if len(paths) > 1 else paths[0].stem)
         job = ConversionJob(
             items=paths,
             target_format=target,
@@ -599,7 +844,22 @@ class MainWindow(QMainWindow):
             self._worker.cancel()
 
     def _on_item_finished(self, row: int, result: ConversionResult) -> None:
-        self.queue_panel.mark_item_finished(row, result.success, result.error_message)
+        self.queue_panel.mark_item_finished(
+            row,
+            result.success,
+            result.error_message,
+            output_path=result.output_path,
+            input_bytes=result.input_bytes,
+            output_bytes=result.output_bytes,
+        )
+
+    def _retry_failed_items(self) -> None:
+        """UX-01: Keep only failed queue items and re-run conversion immediately."""
+        failed = self.queue_panel.failed_paths()
+        if not failed:
+            return
+        self.queue_panel.keep_only_paths(failed)
+        self.start_conversion()
 
     def _on_batch_finished(self, summary: BatchSummary) -> None:
         self.queue_panel.set_busy(False)
@@ -626,10 +886,20 @@ class MainWindow(QMainWindow):
             fail_note = f"  |  {summary.failed} failed" if summary.failed > 0 else ""
             msg = f"{badge}  ({summary.elapsed_seconds:.2f}s){fail_note}"
             state = "success" if summary.failed == 0 else "warning"
-            self.action_bar.show_banner(msg, state=state, show_open_buttons=True)
+            self.action_bar.show_banner(
+                msg,
+                state=state,
+                show_open_buttons=True,
+                show_retry=(summary.failed > 0 and summary.mode == ExecutionMode.SEPARATE),
+            )
         else:
             err_detail = summary.errors[0][1] if summary.errors else "Conversion failed."
-            self.action_bar.show_banner(f"Error: {err_detail}", state="error", show_open_buttons=False)
+            self.action_bar.show_banner(
+                f"Error: {err_detail}",
+                state="error",
+                show_open_buttons=False,
+                show_retry=(summary.mode == ExecutionMode.SEPARATE and bool(self.queue_panel.failed_paths())),
+            )
 
     def _cleanup_worker_refs(self) -> None:
         self._worker = None
@@ -702,6 +972,9 @@ class MainWindow(QMainWindow):
 
         def _done(summary: BatchSummary, src_name: str = path.name) -> None:
             if summary.outputs:
+                # FIX-18: Mark watch-folder outputs as seen so same-folder output never re-triggers
+                for out_p in summary.outputs:
+                    self.watch_service.mark_seen(out_p)
                 self.watch_drawer.append_activity(f"Converted: {src_name} → {summary.outputs[0].name}")
                 self._history.append("watch", 1, target.label, summary.outputs[0], "Done")
             else:
@@ -709,10 +982,17 @@ class MainWindow(QMainWindow):
                 self.watch_drawer.append_activity(f"Failed: {src_name} ({err})")
             thread.quit()
 
+        pair = (thread, worker)
+
+        def _prune_watch_pair() -> None:
+            if pair in self._watch_threads:
+                self._watch_threads.remove(pair)
+
         worker.batch_finished.connect(_done)
+        thread.finished.connect(_prune_watch_pair)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
-        self._watch_threads.append((thread, worker))
+        self._watch_threads.append(pair)
         thread.start()
 
     # --- Settings, System Tray & Global Hotkey ---
@@ -734,6 +1014,19 @@ class MainWindow(QMainWindow):
     def _on_max_workers_changed(self, val: int) -> None:
         self._settings.max_workers = max(1, min(4, val))
         self._settings_store.save(self._settings)
+
+    def _on_naming_pattern_changed(self, pattern: str) -> None:
+        self._settings.output_naming_pattern = pattern or "{name}"
+        self._settings_store.save(self._settings)
+
+    def _on_check_updates_clicked(self) -> None:
+        """Manual opt-in Check for Updates (zero background calls)."""
+        self.settings_drawer.set_update_checking()
+        QThreadPool.globalInstance().start(_ManualUpdateCheckRunnable(self._update_bridge))
+
+    def _on_update_check_finished(self, status: str, message: str, url: str) -> None:
+        if shiboken6.isValid(self) and shiboken6.isValid(self.settings_drawer):
+            self.settings_drawer.set_update_status(status, message, url)
 
     def _setup_system_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -823,4 +1116,11 @@ class MainWindow(QMainWindow):
             if t.isRunning():
                 t.quit()
                 t.wait(2000)
+        # Ensure zero orphan FFmpeg/Tesseract subprocesses remain after exit
+        ocr_mod = sys.modules.get("app.core.ocr_engine")
+        if ocr_mod is not None and hasattr(ocr_mod, "terminate_active_subprocesses"):
+            ocr_mod.terminate_active_subprocesses()
+        media_mod = sys.modules.get("app.core.converters.media")
+        if media_mod is not None and hasattr(media_mod, "terminate_active_subprocesses"):
+            media_mod.terminate_active_subprocesses()
         super().closeEvent(event)

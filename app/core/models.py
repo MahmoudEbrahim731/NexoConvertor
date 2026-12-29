@@ -22,6 +22,7 @@ class FileFormat(Enum):
     TXT = "txt"
     HTML = "html"
     RTF = "rtf"
+    EPUB = "epub"
     # Data
     CSV = "csv"
     XLSX = "xlsx"
@@ -35,6 +36,9 @@ class FileFormat(Enum):
     BMP = "bmp"
     TIFF = "tiff"
     ICO = "ico"
+    HEIC = "heic"
+    AVIF = "avif"
+    SVG = "svg"
     # Media
     MP4 = "mp4"
     MKV = "mkv"
@@ -62,6 +66,7 @@ class FileFormat(Enum):
             "tif": "tiff",
             "markdown": "md",
             "mdown": "md",
+            "heif": "heic",
         }
         normalized = aliases.get(ext, ext)
         for member in cls:
@@ -133,7 +138,7 @@ class VideoResolution(Enum):
 @dataclass(slots=True)
 class ConversionOptions:
     include_source_headers: bool = False
-    csv_utf8_bom: bool = False
+    csv_utf8_bom: bool = True
     pdf_render_dpi: int = 300
     jpg_quality: int = 95
     webp_lossless: bool = False
@@ -151,8 +156,59 @@ class ConversionOptions:
     lock_aspect_ratio: bool = True
     video_resolution: VideoResolution = VideoResolution.ORIGINAL
     page_range: str = ""
+    per_file_page_ranges: dict[str, str] = field(default_factory=dict)
     pdf_passwords: dict[str, str] = field(default_factory=dict)
     max_workers: int = 3
+    # Approved Offline Features (FEAT-01..07, FEAT-09)
+    pdf_split_mode: str = "none"  # none | every_page | every_n | ranges
+    pdf_split_every_n: int = 1
+    pdf_split_ranges: str = ""
+    pdf_encrypt_password: str = ""
+    pdf_remove_password: bool = False
+    pdf_rotate_degrees: int = 0  # 0 | 90 | 180 | 270
+    pdf_page_rotations: dict[str, dict[int, int]] = field(default_factory=dict)
+    pdf_searchable_ocr: bool = False
+    pdf_target_dpi: int = 0  # 0=auto | 72 | 150 | 300
+    pdf_grayscale: bool = False
+    pdf_strip_metadata: bool = False
+    pdf_watermark_text: str = ""
+    pdf_add_page_numbers: bool = False
+    image_strip_exif: bool = False
+    image_quality_override: int = 0  # 0=auto | 1..100
+    png_quantize_8bit: bool = False
+    csv_delimiter: str = ","
+    json_format: str = "pretty"  # pretty | minified | jsonl
+    output_naming_pattern: str = "{name}"
+
+    def page_range_for(self, src: Path | str) -> str:
+        """Return per-file page range if configured for *src*, else fallback to global page_range."""
+        key = str(src)
+        if key in self.per_file_page_ranges:
+            val = self.per_file_page_ranges[key].strip()
+            if val:
+                return val
+        try:
+            resolved = str(Path(src).resolve())
+            if resolved in self.per_file_page_ranges:
+                val = self.per_file_page_ranges[resolved].strip()
+                if val:
+                    return val
+        except OSError:
+            pass
+        return self.page_range
+
+    def page_rotations_for(self, src: Path | str) -> dict[int, int]:
+        """Return per-page rotation map {1-based page: degrees} for *src* if configured."""
+        key = str(src)
+        if key in self.pdf_page_rotations:
+            return self.pdf_page_rotations[key]
+        try:
+            resolved = str(Path(src).resolve())
+            if resolved in self.pdf_page_rotations:
+                return self.pdf_page_rotations[resolved]
+        except OSError:
+            pass
+        return {}
 
 
 @dataclass(slots=True)
@@ -165,6 +221,9 @@ class QueueItem:
     output_path: Path | None = None
     error_message: str = ""
     page_range: str = ""
+    page_count: int = 0
+    output_size_bytes: int = 0
+    page_rotations: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -187,6 +246,8 @@ class ConversionResult:
     elapsed_seconds: float
     error_message: str = ""
     output_files: list[Path] = field(default_factory=list)
+    input_bytes: int = 0
+    output_bytes: int = 0
 
 
 @dataclass(slots=True)

@@ -14,6 +14,8 @@ from app.config import APP_NAME, get_asset_path
 
 _HKCU_SHELL_KEY = r"Software\Classes\*\shell\NexoConvertor"
 _HKCU_CMD_KEY = rf"{_HKCU_SHELL_KEY}\command"
+_HKCU_DIR_SHELL_KEY = r"Software\Classes\Directory\shell\NexoConvertor"
+_HKCU_DIR_CMD_KEY = rf"{_HKCU_DIR_SHELL_KEY}\command"
 
 _WM_HOTKEY = 0x0312
 _MOD_CONTROL = 0x0002
@@ -96,40 +98,67 @@ def is_context_menu_registered() -> bool:
         return False
 
 
+def _notify_shell_associations_changed() -> None:
+    """Notify Windows Explorer immediately so new/removed context-menu verbs appear without reboot."""
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:
+        pass
+
+
+def _build_context_menu_entries() -> list[tuple[str, dict[str, str], str, str]]:
+    """Build exact HKCU registry structure matching installer/NexoConvertor.iss."""
+    icon_val = _build_icon_value()
+    launch_cmd = _build_launch_command()
+    entries: list[tuple[str, dict[str, str], str, str]] = []
+    for shell_key, cmd_key in (
+        (_HKCU_SHELL_KEY, _HKCU_CMD_KEY),
+        (_HKCU_DIR_SHELL_KEY, _HKCU_DIR_CMD_KEY),
+    ):
+        values: dict[str, str] = {
+            "": f"Convert with {APP_NAME}",
+            "MultiSelectModel": "Player",
+        }
+        if icon_val:
+            values["Icon"] = icon_val
+        entries.append((shell_key, values, cmd_key, launch_cmd))
+    return entries
+
+
 def register_context_menu() -> tuple[bool, str]:
-    """Register HKCU\\Software\\Classes\\*\\shell\\NexoConvertor without Admin/UAC."""
+    """Register HKCU file & folder right-click verbs with MultiSelectModel=Player (no Admin/UAC)."""
     if os.name != "nt":
         return False, "Context menu integration is only available on Windows."
     import winreg
 
     try:
-        icon_val = _build_icon_value()
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _HKCU_SHELL_KEY) as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, f"Convert with {APP_NAME}")
-            if icon_val:
-                winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, icon_val)
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _HKCU_CMD_KEY) as cmd_key:
-            winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, _build_launch_command())
+        for shell_key, values, cmd_key, launch_cmd in _build_context_menu_entries():
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, shell_key) as key:
+                for val_name, val_data in values.items():
+                    winreg.SetValueEx(key, val_name, 0, winreg.REG_SZ, val_data)
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, cmd_key) as c_key:
+                winreg.SetValueEx(c_key, "", 0, winreg.REG_SZ, launch_cmd)
+        _notify_shell_associations_changed()
         return True, f"Registered 'Convert with {APP_NAME}' in Explorer right-click menu."
     except OSError as exc:
         return False, f"Failed to register context menu: {exc}"
 
 
 def unregister_context_menu() -> tuple[bool, str]:
-    """Remove HKCU\\Software\\Classes\\*\\shell\\NexoConvertor cleanly."""
+    """Remove HKCU file & folder right-click context menu entries cleanly."""
     if os.name != "nt":
         return False, "Context menu integration is only available on Windows."
     import winreg
 
     try:
-        try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _HKCU_CMD_KEY)
-        except FileNotFoundError:
-            pass
-        try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _HKCU_SHELL_KEY)
-        except FileNotFoundError:
-            pass
+        for key_path in (_HKCU_CMD_KEY, _HKCU_SHELL_KEY, _HKCU_DIR_CMD_KEY, _HKCU_DIR_SHELL_KEY):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path)
+            except FileNotFoundError:
+                pass
+        _notify_shell_associations_changed()
         return True, "Removed right-click context menu entry."
     except OSError as exc:
         return False, f"Failed to remove context menu: {exc}"

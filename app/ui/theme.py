@@ -7,6 +7,8 @@ from enum import Enum
 
 from PySide6.QtGui import QColor, QPalette
 
+from app.config import get_asset_path
+
 
 class ThemeMode(Enum):
     LIGHT = "light"
@@ -167,6 +169,9 @@ def build_palette(mode: ThemeMode) -> QPalette:
 def build_stylesheet(mode: ThemeMode) -> str:
     """Generate clean, strictly valid Qt6 QSS for Obsidian & Titanium (Dark) and Studio Platinum (Light)."""
     t = get_tokens(mode)
+    suffix = "dark" if mode == ThemeMode.DARK else "light"
+    up_svg = get_asset_path(f"icons/chevron_up_{suffix}.svg").as_posix()
+    down_svg = get_asset_path(f"icons/chevron_down_{suffix}.svg").as_posix()
     return f"""
 QWidget {{
     background-color: transparent;
@@ -257,7 +262,7 @@ QPushButton#modeSegment {{
     color: {t.text_secondary};
     border: 1px solid transparent;
     border-radius: 7px;
-    padding: 4px 18px;
+    padding: 4px 16px;
     font-weight: 500;
     outline: none;
 }}
@@ -271,7 +276,7 @@ QPushButton#modeSegment:checked {{
     background-color: {t.bg_segment_active};
     color: {t.text_primary};
     border: 1px solid {t.border_hairline};
-    padding: 4px 18px;
+    padding: 4px 16px;
     font-weight: 600;
 }}
 
@@ -319,6 +324,28 @@ QPushButton#bannerPillButton {{
 QPushButton#bannerPillButton:hover {{
     background-color: {t.bg_control_hover};
     border-color: {t.border_hover};
+}}
+
+QPushButton#bannerDismissButton {{
+    background-color: transparent;
+    color: {t.text_secondary};
+    border: none;
+    border-radius: 6px;
+    padding: 0px;
+    font-size: 15px;
+    font-weight: 600;
+    outline: none;
+}}
+
+QPushButton#bannerDismissButton:hover {{
+    background-color: {t.topbar_hover};
+    color: {t.text_primary};
+    border: none;
+}}
+
+QPushButton#bannerDismissButton:pressed {{
+    background-color: {t.topbar_pressed};
+    border: none;
 }}
 
 /* --- Slide-Over Drawers & Modal Sections --- */
@@ -481,13 +508,14 @@ QComboBox:hover, QLineEdit:hover, QSpinBox:hover {{
 }}
 
 QComboBox:focus, QLineEdit:focus, QSpinBox:focus {{
-    border: 1px solid {t.border_focus};
+    border: 1px solid {t.border_hover};
     background-color: {t.bg_surface};
 }}
 
 QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled {{
     color: {t.text_disabled};
     background-color: {t.bg_canvas};
+    border: 1px solid {t.border_hairline};
 }}
 
 QComboBox::drop-down {{
@@ -497,6 +525,55 @@ QComboBox::drop-down {{
     border: none;
     border-top-right-radius: 8px;
     border-bottom-right-radius: 8px;
+}}
+
+QComboBox::down-arrow {{
+    image: url("{down_svg}");
+    width: 10px;
+    height: 10px;
+}}
+
+QSpinBox {{
+    padding-right: 24px;
+}}
+
+QSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 22px;
+    border-left: 1px solid {t.border_hairline};
+    border-bottom: 1px solid {t.border_hairline};
+    border-top-right-radius: 7px;
+    background-color: transparent;
+}}
+
+QSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 22px;
+    border-left: 1px solid {t.border_hairline};
+    border-bottom-right-radius: 7px;
+    background-color: transparent;
+}}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+    background-color: {t.bg_control_hover};
+}}
+
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {{
+    background-color: {t.bg_control_pressed};
+}}
+
+QSpinBox::up-arrow {{
+    image: url("{up_svg}");
+    width: 10px;
+    height: 10px;
+}}
+
+QSpinBox::down-arrow {{
+    image: url("{down_svg}");
+    width: 10px;
+    height: 10px;
 }}
 
 QComboBox QAbstractItemView {{
@@ -606,6 +683,71 @@ QLineEdit#inlinePagesEdit {{
 
 QLineEdit#inlinePagesEdit:focus {{
     border-color: {t.border_focus};
+}}
+
+QLineEdit#inlinePagesEdit[invalid="true"] {{
+    border: 1.5px solid {t.status_error};
+    background-color: {t.status_error_bg};
+}}
+
+QLabel#pageCountPill {{
+    background-color: {t.bg_control};
+    color: {t.text_secondary};
+    border: 1px solid {t.border_hairline};
+    border-radius: 6px;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+}}
+
+QLabel#sizeDeltaPill {{
+    background-color: {t.status_success_bg};
+    color: {t.status_success};
+    border: 1px solid {t.status_success_border};
+    border-radius: 6px;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+}}
+
+QFrame#missingEnginePill {{
+    background-color: {t.status_warning_bg};
+    border: 1px solid {t.status_warning_border};
+    border-radius: 14px;
+}}
+
+QFrame#missingEnginePill QLabel {{
+    color: {t.status_warning};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QFrame#dropOverlay {{
+    background-color: {"rgba(11, 13, 18, 218)" if mode == ThemeMode.DARK else "rgba(245, 246, 248, 224)"};
+    border: 2px dashed {t.border_focus};
+    border-radius: 16px;
+}}
+
+QLabel#dropOverlayTitle {{
+    font-family: "Segoe UI Variable Display", "Segoe UI Semibold", "Segoe UI", sans-serif;
+    font-size: 20px;
+    font-weight: 700;
+    color: {t.text_primary};
+}}
+
+QFrame#pdfThumbCard {{
+    background-color: {t.bg_surface};
+    border: 1.5px solid {t.border_hairline};
+    border-radius: 10px;
+}}
+
+QFrame#pdfThumbCard[selected="true"] {{
+    border: 1.5px solid {t.border_focus};
+}}
+
+QFrame#pdfThumbCard[excluded="true"] {{
+    background-color: {t.bg_canvas};
+    border: 1.5px dashed {t.status_error_border};
 }}
 
 /* --- Slim Modern Progress Bar --- */

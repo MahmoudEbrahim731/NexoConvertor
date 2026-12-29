@@ -9,6 +9,7 @@ spec_dir = Path(SPECPATH)
 datas = [
     ("app/assets/logo.ico", "app/assets"),
     ("app/assets/logo.png", "app/assets"),
+    ("app/assets/icons", "app/assets/icons"),
     ("app/assets/tessdata", "app/assets/tessdata"),
 ]
 
@@ -39,6 +40,9 @@ hiddenimports = [
     "PIL.Image",
     "PIL.ImageOps",
     "PIL.ImageEnhance",
+    "PIL.ImageCms",
+    "PIL.ImageSequence",
+    "pillow_heif",
     "pandas",
     "openpyxl",
     "openpyxl.cell._writer",
@@ -55,6 +59,7 @@ hiddenimports = [
     "striprtf",
     "striprtf.striprtf",
     "PySide6.QtNetwork",
+    "PySide6.QtSvg",
 ]
 
 # Exclude dev, test, scientific, and unused heavy Qt modules to keep NexoConvertor.exe lean

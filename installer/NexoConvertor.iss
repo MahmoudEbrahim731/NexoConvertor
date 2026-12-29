@@ -2,7 +2,7 @@
 ; Relative paths only — zero hardcoded user-specific paths.
 
 #define MyAppName "NexoConvertor"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "NexoConvertor"
 #define MyAppExeName "NexoConvertor.exe"
 
@@ -30,13 +30,14 @@ OutputBaseFilename=NexoConvertor Setup
 CloseApplications=yes
 RestartApplications=no
 ChangesAssociations=yes
+UsePreviousTasks=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "contextmenu"; Description: "Add ""Convert with {#MyAppName}"" to Windows Right-Click Menu"; GroupDescription: "Windows Integration:"; Flags: unchecked
+Name: "contextmenu"; Description: "Add ""Convert with {#MyAppName}"" to Windows Right-Click Menu"; GroupDescription: "Windows Integration:"; Flags: checkedonce
 
 [Files]
 Source: "..\dist\NexoConvertor\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -49,9 +50,16 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 ; Optional Explorer right-click menu under HKA (HKCU for per-user, HKLM for all-users)
 Root: HKA; Subkey: "Software\Classes\*\shell\NexoConvertor"; ValueType: string; ValueName: ""; ValueData: "Convert with {#MyAppName}"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\*\shell\NexoConvertor"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\NexoConvertor"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\*\shell\NexoConvertor\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+; Folder right-click menu under HKA
+Root: HKA; Subkey: "Software\Classes\Directory\shell\NexoConvertor"; ValueType: string; ValueName: ""; ValueData: "Convert with {#MyAppName}"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\NexoConvertor"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\NexoConvertor"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\NexoConvertor\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 ; Clean up HKCU context menu on uninstall if enabled later from inside app Settings
 Root: HKCU; Subkey: "Software\Classes\*\shell\NexoConvertor"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\NexoConvertor"; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

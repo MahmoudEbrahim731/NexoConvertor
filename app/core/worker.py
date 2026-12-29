@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import traceback
@@ -20,19 +21,21 @@ from app.core.matrix import AUDIO_FORMATS, VIDEO_FORMATS
 from app.core.models import (
     BatchSummary,
     ConversionJob,
+    ConversionOptions,
     ConversionResult,
     ExecutionMode,
     FileFormat,
     format_fidelity_badge,
 )
+from app.core.naming import format_output_stem
 from app.core.page_range import parse_page_range
 
 logger = logging.getLogger("nexoconvertor.worker")
 _HEAVY_MEDIA = set(VIDEO_FORMATS) | set(AUDIO_FORMATS)
 
 
-def _count_pdf_pages_safe(paths: list[Path], passwords: dict[str, str], page_range: str) -> tuple[int, int]:
-    """Return (total_pdf_pages, processed_pdf_pages) across queued PDFs without raising."""
+def _count_pdf_pages_safe(paths: list[Path], options: ConversionOptions) -> tuple[int, int]:
+    """Return (total_pdf_pages, processed_pdf_pages) across queued PDFs honoring per-file ranges."""
     pdf_paths = [p for p in paths if FileFormat.from_path(p) == FileFormat.PDF and p.is_file()]
     if not pdf_paths:
         return 0, 0
@@ -47,13 +50,13 @@ def _count_pdf_pages_safe(paths: list[Path], passwords: dict[str, str], page_ran
         try:
             with pymupdf.open(p) as doc:
                 if doc.needs_pass:
-                    pw = passwords.get(str(p.resolve()))
+                    pw = options.pdf_passwords.get(str(p.resolve()))
                     if not pw or not doc.authenticate(pw):
                         continue
                 n_pages = len(doc)
                 total += n_pages
                 try:
-                    processed += len(parse_page_range(page_range, n_pages))
+                    processed += len(parse_page_range(options.page_range_for(p), n_pages))
                 except Exception:
                     processed += n_pages
         except Exception:
@@ -93,11 +96,13 @@ class ConversionWorker(QObject):
         finally:
             # Wipe in-memory PDF passwords immediately after job finishes
             job.options.pdf_passwords.clear()
+            job.options.pdf_encrypt_password = ""
 
     def _compute_worker_count(self, src_formats: list[FileFormat]) -> int:
         if len(self._job.items) <= 1:
             return 1
-        user_cap = max(1, min(4, int(self._job.options.max_workers)))
+        cpu_cap = max(1, min(os.cpu_count() or 2, 4))
+        user_cap = max(1, min(cpu_cap, int(self._job.options.max_workers)))
         is_heavy = (
             self._job.target_format in _HEAVY_MEDIA
             or any(f in _HEAVY_MEDIA or f == FileFormat.PDF for f in src_formats)
@@ -111,9 +116,7 @@ class ConversionWorker(QObject):
         job = self._job
         src_formats = [f for p in job.items if (f := FileFormat.from_path(p)) is not None]
         input_bytes = sum(p.stat().st_size for p in job.items if p.is_file())
-        total_pages, processed_pages = _count_pdf_pages_safe(
-            job.items, job.options.pdf_passwords, job.options.page_range
-        )
+        total_pages, processed_pages = _count_pdf_pages_safe(job.items, job.options)
 
         outputs: list[Path] = []
         errors: list[tuple[str, str]] = []
@@ -146,10 +149,16 @@ class ConversionWorker(QObject):
                 )
 
             out_dir = job.output_dir if job.output_dir else src.parent
+            stem = format_output_stem(
+                job.options.output_naming_pattern,
+                src,
+                job.target_format,
+                index=idx + 1,
+            )
             with self._path_lock:
                 dst = resolve_safe_output_path(
                     out_dir,
-                    src.stem,
+                    stem,
                     job.target_format.extension,
                     protected_paths=reserved_paths,
                 )
@@ -167,6 +176,8 @@ class ConversionWorker(QObject):
                     progress_cb=lambda pct, stage, i=idx: self.item_progress.emit(i, pct, stage),
                 )
                 elapsed = time.perf_counter() - item_start
+                src_size = src.stat().st_size if src.is_file() else 0
+                out_size = sum(p.stat().st_size for p in created if p.is_file())
                 return (
                     idx,
                     ConversionResult(
@@ -177,6 +188,8 @@ class ConversionWorker(QObject):
                         mode=ExecutionMode.SEPARATE,
                         elapsed_seconds=elapsed,
                         output_files=created,
+                        input_bytes=src_size,
+                        output_bytes=out_size,
                     ),
                     False,
                     "",
@@ -203,36 +216,35 @@ class ConversionWorker(QObject):
                 )
 
         max_workers = self._compute_worker_count(src_formats)
-        results_by_idx: dict[int, tuple[ConversionResult | None, bool, str]] = {}
+
+        def _handle_result(r_idx: int, res: ConversionResult | None, was_cancelled: bool, tb: str) -> None:
+            nonlocal succeeded, failed, cancelled
+            if was_cancelled or res is None:
+                if was_cancelled:
+                    cancelled = True
+                return
+            if res.success:
+                succeeded += 1
+                outputs.extend(res.output_files)
+            else:
+                failed += 1
+                errors.append((job.items[r_idx].name, res.error_message))
+                self.error_occurred.emit(r_idx, res.error_message, tb)
+            # FIX-20: Emit item_finished immediately upon completion for real-time per-row UX
+            self.item_finished.emit(r_idx, res)
 
         if max_workers == 1:
             for idx, src in enumerate(job.items):
                 r_idx, res, was_cancelled, tb = _process_one(idx, src)
-                results_by_idx[r_idx] = (res, was_cancelled, tb)
+                _handle_result(r_idx, res, was_cancelled, tb)
                 if was_cancelled:
-                    cancelled = True
                     break
         else:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = {pool.submit(_process_one, idx, src): idx for idx, src in enumerate(job.items)}
                 for fut in as_completed(futures):
                     r_idx, res, was_cancelled, tb = fut.result()
-                    results_by_idx[r_idx] = (res, was_cancelled, tb)
-                    if was_cancelled:
-                        cancelled = True
-
-        for idx in sorted(results_by_idx.keys()):
-            res, was_cancelled, tb = results_by_idx[idx]
-            if was_cancelled or res is None:
-                continue
-            if res.success:
-                succeeded += 1
-                outputs.extend(res.output_files)
-            else:
-                failed += 1
-                errors.append((job.items[idx].name, res.error_message))
-                self.error_occurred.emit(idx, res.error_message, tb)
-            self.item_finished.emit(idx, res)
+                    _handle_result(r_idx, res, was_cancelled, tb)
 
         output_bytes = sum(p.stat().st_size for p in outputs if p.is_file())
         summary = BatchSummary(
@@ -259,9 +271,7 @@ class ConversionWorker(QObject):
         job = self._job
         src_formats = [f for p in job.items if (f := FileFormat.from_path(p)) is not None]
         input_bytes = sum(p.stat().st_size for p in job.items if p.is_file())
-        total_pages, processed_pages = _count_pdf_pages_safe(
-            job.items, job.options.pdf_passwords, job.options.page_range
-        )
+        total_pages, processed_pages = _count_pdf_pages_safe(job.items, job.options)
 
         out_dir = job.output_dir if job.output_dir else job.items[0].parent
         stem = job.merged_filename.strip() or f"{job.items[0].stem}_merged"
@@ -286,6 +296,7 @@ class ConversionWorker(QObject):
                 progress_cb=_broadcast_progress,
             )
             elapsed = time.perf_counter() - started_at
+            output_bytes = final_path.stat().st_size if final_path.is_file() else 0
             result = ConversionResult(
                 success=True,
                 source_paths=list(job.items),
@@ -294,11 +305,11 @@ class ConversionWorker(QObject):
                 mode=ExecutionMode.MERGE,
                 elapsed_seconds=elapsed,
                 output_files=[final_path],
+                input_bytes=input_bytes,
+                output_bytes=output_bytes,
             )
             for idx in range(len(job.items)):
                 self.item_finished.emit(idx, result)
-
-            output_bytes = final_path.stat().st_size if final_path.is_file() else 0
             summary = BatchSummary(
                 mode=ExecutionMode.MERGE,
                 total_inputs=len(job.items),

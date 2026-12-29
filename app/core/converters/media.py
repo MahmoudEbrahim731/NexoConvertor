@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import threading
 from pathlib import Path
+from typing import Any
 
 from app.core.converters.base import (
     BaseConverter,
@@ -27,6 +29,80 @@ _IMAGE_SET = set(IMAGE_FORMATS)
 
 def _creation_flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+_ACTIVE_PROCS: set[subprocess.Popen[str]] = set()
+_PROC_LOCK = threading.Lock()
+
+
+def terminate_active_subprocesses() -> None:
+    """Terminate any running FFmpeg subprocesses cleanly on cancel or app exit."""
+    with _PROC_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except OSError:
+            pass
+
+
+def probe_media_streams(src: Path) -> dict[str, Any]:
+    """Probe video/audio/subtitle stream metadata via ffprobe (FIX-16, FIX-17)."""
+    info: dict[str, Any] = {
+        "has_video": False,
+        "has_audio": False,
+        "has_subtitle": False,
+        "width": 0,
+        "height": 0,
+        "fps": 30.0,
+    }
+    ffprobe = find_ffprobe()
+    if ffprobe is None:
+        return info
+    try:
+        proc = subprocess.run(
+            [
+                str(ffprobe),
+                "-v",
+                "error",
+                "-show_streams",
+                "-of",
+                "json",
+                str(src),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=_creation_flags(),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return info
+        data = json.loads(proc.stdout)
+        for st in data.get("streams", []):
+            ctype = st.get("codec_type")
+            if ctype == "video" and not info["has_video"]:
+                info["has_video"] = True
+                info["width"] = int(st.get("width") or 0)
+                info["height"] = int(st.get("height") or 0)
+                rate = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "30/1")
+                if "/" in rate:
+                    num, den = rate.split("/", 1)
+                    if float(den) > 0:
+                        fps = float(num) / float(den)
+                        if 1.0 <= fps <= 120.0:
+                            info["fps"] = fps
+            elif ctype == "audio":
+                info["has_audio"] = True
+            elif ctype == "subtitle":
+                info["has_subtitle"] = True
+    except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError):
+        pass
+    return info
 
 
 def probe_duration_seconds(src: Path) -> float:
@@ -79,6 +155,8 @@ def run_ffmpeg_with_progress(
         errors="replace",
         creationflags=_creation_flags(),
     )
+    with _PROC_LOCK:
+        _ACTIVE_PROCS.add(proc)
     stderr_chunks: list[str] = []
 
     def _drain_stderr() -> None:
@@ -118,6 +196,8 @@ def run_ffmpeg_with_progress(
             err = "".join(stderr_chunks).strip() or f"FFmpeg exited with code {ret}"
             raise ConversionError(f"FFmpeg conversion failed: {err}")
     finally:
+        with _PROC_LOCK:
+            _ACTIVE_PROCS.discard(proc)
         if proc.poll() is None:
             proc.kill()
 
@@ -131,11 +211,12 @@ def _crf_and_audio_bitrate(options: ConversionOptions) -> tuple[str, str]:
 
 
 def _video_scale_filter(options: ConversionOptions) -> list[str]:
+    """Return video filter ensuring even dimensions for libx264/yuv420p compatibility (FIX-16)."""
     if options.video_resolution == VideoResolution.P1080:
-        return ["-vf", "scale=-2:'min(1080,ih)'"]
+        return ["-vf", "scale=-2:'min(1080,ih)',pad=ceil(iw/2)*2:ceil(ih/2)*2"]
     if options.video_resolution == VideoResolution.P720:
-        return ["-vf", "scale=-2:'min(720,ih)'"]
-    return []
+        return ["-vf", "scale=-2:'min(720,ih)',pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+    return ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
 
 
 def build_ffmpeg_args(
@@ -198,20 +279,44 @@ def build_ffmpeg_args(
     # Video -> Video
     if src_fmt in _VIDEO_SET and dst_fmt in _VIDEO_SET:
         scale_args = _video_scale_filter(options)
+        has_custom_scale = options.video_resolution != VideoResolution.ORIGINAL
         if (
             stream_copy
-            and not scale_args
+            and not has_custom_scale
             and options.quality_preset == QualityPreset.ORIGINAL
             and dst_fmt in (FileFormat.MP4, FileFormat.MKV, FileFormat.MOV)
         ):
             extra = ["-movflags", "+faststart"] if dst_fmt in (FileFormat.MP4, FileFormat.MOV) else []
-            return [*base, "-c", "copy", *extra, str(tmp_dst)]
+            return [*base, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy", *extra, str(tmp_dst)]
         if dst_fmt == FileFormat.AVI:
-            return [*base, *scale_args, "-c:v", "mpeg4", "-qscale:v", "2", "-c:a", "libmp3lame", "-b:a", audio_br, str(tmp_dst)]
+            return [
+                *base,
+                *scale_args,
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c:v",
+                "mpeg4",
+                "-qscale:v",
+                "2",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                audio_br,
+                str(tmp_dst),
+            ]
         extra = ["-movflags", "+faststart"] if dst_fmt in (FileFormat.MP4, FileFormat.MOV) else []
+        sub_codec = "mov_text" if dst_fmt in (FileFormat.MP4, FileFormat.MOV) else "copy"
         return [
             *base,
             *scale_args,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-map",
+            "0:s?",
             "-c:v",
             "libx264",
             "-crf",
@@ -224,6 +329,8 @@ def build_ffmpeg_args(
             "aac",
             "-b:a",
             audio_br,
+            "-c:s",
+            sub_codec,
             *extra,
             str(tmp_dst),
         ]
@@ -266,6 +373,12 @@ class MediaConverter(BaseConverter):
 
         if find_ffmpeg() is None:
             raise ConversionError(FFMPEG_INSTALL_GUIDANCE)
+
+        # FIX-16: Verify audio stream exists before Video -> Audio extraction
+        if src_fmt in _VIDEO_SET and dst_fmt in _AUDIO_SET:
+            stream_info = probe_media_streams(src)
+            if find_ffprobe() is not None and not stream_info["has_audio"]:
+                raise ConversionError(f"'{src.name}' contains no audio track to extract.")
 
         duration = probe_duration_seconds(src)
         if progress_cb:

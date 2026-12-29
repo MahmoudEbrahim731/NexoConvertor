@@ -86,7 +86,7 @@ def test_parse_cli_args_skips_smoke_check_flag_and_value(tmp_path: Path) -> None
 def test_build_exe_spec_static_audit() -> None:
     from app.config import APP_VERSION
 
-    assert APP_VERSION == "1.0.0"
+    assert APP_VERSION == "1.1.0"
 
     spec_path = PROJECT_ROOT / "build_exe.spec"
     assert spec_path.is_file(), "build_exe.spec must exist at project root"
@@ -98,6 +98,7 @@ def test_build_exe_spec_static_audit() -> None:
     assert 'icon="app/assets/logo.ico"' in content or "icon='app/assets/logo.ico'" in content
     assert "app/assets/logo.ico" in content
     assert "app/assets/logo.png" in content
+    assert "app/assets/icons" in content
     assert "app/assets/tessdata" in content
     for pkg in ("pytest", "tkinter", "matplotlib", "scipy"):
         assert f'"{pkg}"' in content or f"'{pkg}'" in content
@@ -121,7 +122,15 @@ def test_inno_setup_script_static_audit() -> None:
     assert "Compression=lzma2/ultra64" in content
     assert "SolidCompression=yes" in content
     assert "uninsdeletekey" in content
+    assert "ChangesAssociations=yes" in content
+    assert "UsePreviousTasks=no" in content
     assert "OutputBaseFilename=NexoConvertor Setup" in content
+    assert 'Name: "contextmenu"' in content
+    assert "Flags: checkedonce" in content
+    assert "Flags: unchecked" not in content
+    assert r'Subkey: "Software\Classes\*\shell\NexoConvertor"' in content
+    assert r'Subkey: "Software\Classes\Directory\shell\NexoConvertor"' in content
+    assert 'ValueName: "MultiSelectModel"; ValueData: "Player"' in content
     assert not re.search(r"[A-Za-z]:\\Users\\", content), "No hardcoded C:\\Users\\ paths allowed"
     assert not re.search(r"F:\\", content), "No hardcoded F:\\ paths allowed"
 
@@ -136,3 +145,63 @@ def test_zero_legacy_beige_or_brass_colors_in_app() -> None:
             if hex_code.lower() in text.lower():
                 hits.append(f"{py_file.relative_to(PROJECT_ROOT)}:{hex_code}")
     assert hits == [], f"Legacy beige/brass hex codes still present: {hits}"
+
+
+def test_single_instance_lock_and_multiselect_retry_backoff(qapp_session, tmp_path: Path) -> None:
+    """Verify QLockFile elects one primary and try_send_to_existing_instance retries until server binds."""
+    import threading
+    import time
+
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    from app.core.ipc import (
+        SingleInstanceServer,
+        acquire_single_instance_lock,
+        try_send_to_existing_instance,
+    )
+
+    lock_name = f"NexoConvertor_TestLock_{tmp_path.name}"
+    lock1 = acquire_single_instance_lock(lock_name)
+    assert lock1 is not None
+    try:
+        assert acquire_single_instance_lock(lock_name) is None
+    finally:
+        lock1.unlock()
+
+    # Simulate cold Explorer multi-select: secondary client retries before primary binds QLocalServer
+    srv_name = f"NexoConvertor_RetryIPC_{tmp_path.name}"
+    sample = tmp_path / "multi_file.txt"
+    sample.write_text("hello", encoding="utf-8")
+
+    received: list[list[Path]] = []
+    server = SingleInstanceServer(server_name=srv_name)
+    server.files_received.connect(lambda paths: received.append(paths))
+
+    sent_ok: list[bool] = []
+
+    def _secondary_sender() -> None:
+        ok = try_send_to_existing_instance(
+            [sample],
+            server_name=srv_name,
+            timeout_ms=250,
+            retries=15,
+            retry_delay_ms=60,
+        )
+        sent_ok.append(ok)
+
+    t = threading.Thread(target=_secondary_sender, daemon=True)
+    t.start()
+
+    # Delay server start by 180ms so client must retry cleanly
+    time.sleep(0.18)
+    assert server.start()
+
+    loop = QEventLoop()
+    QTimer.singleShot(1500, loop.quit)
+    server.files_received.connect(lambda _p: loop.quit())
+    loop.exec()
+    t.join(timeout=3.0)
+    server.close()
+
+    assert sent_ok == [True]
+    assert received and received[0] == [sample]

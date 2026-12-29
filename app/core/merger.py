@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     import pandas as pd
 
 _DATA_ONLY = {FileFormat.CSV, FileFormat.XLSX, FileFormat.JSON, FileFormat.XML}
-_RASTER_SET = set(RASTER_IMAGE_FORMATS)
+_RASTER_SET = set(RASTER_IMAGE_FORMATS) | {FileFormat.HEIC, FileFormat.AVIF}
 _VIDEO_SET = set(VIDEO_FORMATS)
 _AUDIO_SET = set(AUDIO_FORMATS)
 
@@ -114,25 +114,30 @@ class FileMerger:
 
                     if fmt == FileFormat.PDF:
                         pw = options.pdf_passwords.get(str(src.resolve()))
+                        per_rot = options.page_rotations_for(src)
+                        global_rot = int(options.pdf_rotate_degrees or 0) % 360
                         with open_pdf_checked(src, password=pw) as sdoc:
-                            selected = parse_page_range(options.page_range, len(sdoc))
-                            if selected == list(range(len(sdoc))):
+                            selected = parse_page_range(options.page_range_for(src), len(sdoc))
+                            if selected == list(range(len(sdoc))) and not per_rot and not global_rot:
                                 out_doc.insert_pdf(sdoc)
                             else:
                                 for p_idx in selected:
                                     out_doc.insert_pdf(sdoc, from_page=p_idx, to_page=p_idx)
+                                    deg = (global_rot + int(per_rot.get(p_idx + 1, 0))) % 360
+                                    if deg:
+                                        out_doc[-1].set_rotation((out_doc[-1].rotation + deg) % 360)
                     elif fmt in _RASTER_SET:
+                        from app.core.converters.image import save_images_to_pdf
+
                         raw_img, _ = load_oriented_image(src)
                         img = resize_image_smart(raw_img, options)
                         if img is not raw_img:
                             raw_img.close()
                         try:
-                            buf = io.BytesIO()
-                            rgb_or_rgba = img if img.mode in ("RGB", "RGBA", "L") else img.convert("RGBA")
-                            rgb_or_rgba.save(buf, format="PNG")
-                            rect = pymupdf.Rect(0, 0, float(rgb_or_rgba.width), float(rgb_or_rgba.height))
-                            page = out_doc.new_page(width=rect.width, height=rect.height)
-                            page.insert_image(rect, stream=buf.getvalue())
+                            img_pdf = stage / f"img_{idx}.pdf"
+                            save_images_to_pdf([img], img_pdf, options=options)
+                            with pymupdf.open(img_pdf) as idoc:
+                                out_doc.insert_pdf(idoc)
                         finally:
                             img.close()
                     else:
@@ -339,12 +344,18 @@ class FileMerger:
         cancel_event: threading.Event,
         progress_cb: ProgressCallback | None,
     ) -> Path:
-        from app.core.converters.media import probe_duration_seconds, run_ffmpeg_with_progress
+        from app.core.converters.media import (
+            probe_duration_seconds,
+            probe_media_streams,
+            run_ffmpeg_with_progress,
+        )
 
         if find_ffmpeg() is None:
             raise ConversionError(FFMPEG_INSTALL_GUIDANCE)
 
-        total_dur = sum(probe_duration_seconds(s) for s in sources)
+        durations = [probe_duration_seconds(s) for s in sources]
+        total_dur = sum(durations)
+        infos = [probe_media_streams(s) for s in sources]
         is_audio_only = all(f in _AUDIO_SET for f in src_formats) or target_format in _AUDIO_SET
 
         with tempfile.TemporaryDirectory(prefix="nexo_media_") as stage_dir:
@@ -355,10 +366,14 @@ class FileMerger:
                 lines.append(f"file '{escaped}'")
             concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-            if all(f == target_format for f in src_formats):
+            # Fast stream-copy concat only when containers, resolutions & audio presence match
+            same_dims = len({(inf["width"], inf["height"]) for inf in infos}) <= 1
+            same_audio = len({inf["has_audio"] for inf in infos}) <= 1
+            if all(f == target_format for f in src_formats) and same_dims and same_audio:
                 try:
                     with atomic_output_path(output_path) as tmp:
-                        args = ["-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", str(tmp)]
+                        extra = ["-movflags", "+faststart"] if target_format in (FileFormat.MP4, FileFormat.MOV) else []
+                        args = ["-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", *extra, str(tmp)]
                         run_ffmpeg_with_progress(args, total_dur, cancel_event, progress_cb)
                     if progress_cb:
                         progress_cb(100, "Merge complete")
@@ -375,8 +390,18 @@ class FileMerger:
             n = len(sources)
             with atomic_output_path(output_path) as tmp:
                 if is_audio_only:
-                    stream_refs = "".join(f"[{i}:a]" for i in range(n))
-                    fcomplex = f"{stream_refs}concat=n={n}:v=0:a=1[outa]"
+                    filter_parts: list[str] = []
+                    concat_refs: list[str] = []
+                    for i in range(n):
+                        if infos[i]["has_audio"] or all(f in _AUDIO_SET for f in src_formats):
+                            filter_parts.append(f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo[a{i}]")
+                        else:
+                            dur = max(0.1, durations[i] or 1.0)
+                            filter_parts.append(
+                                f"anullsrc=r=48000:cl=stereo,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[a{i}]"
+                            )
+                        concat_refs.append(f"[a{i}]")
+                    fcomplex = ";".join(filter_parts) + f";{''.join(concat_refs)}concat=n={n}:v=0:a=1[outa]"
                     codec_args = {
                         FileFormat.WAV: ["-c:a", "pcm_s16le"],
                         FileFormat.FLAC: ["-c:a", "flac"],
@@ -385,28 +410,76 @@ class FileMerger:
                     }.get(target_format, ["-c:a", "aac", "-b:a", "192k"])
                     args = [*input_args, "-filter_complex", fcomplex, "-map", "[outa]", *codec_args, str(tmp)]
                 else:
-                    stream_refs = "".join(f"[{i}:v][{i}:a]" for i in range(n))
-                    fcomplex = f"{stream_refs}concat=n={n}:v=1:a=1[outv][outa]"
-                    args = [
-                        *input_args,
-                        "-filter_complex",
-                        fcomplex,
-                        "-map",
-                        "[outv]",
-                        "-map",
-                        "[outa]",
-                        "-c:v",
-                        "libx264",
-                        "-crf",
-                        "18",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "192k",
-                        str(tmp),
-                    ]
+                    # FIX-17: Normalize mixed resolutions/SAR/FPS and synthesize silence for silent clips
+                    first_w = next((inf["width"] for inf in infos if inf["width"] > 0), 1280)
+                    first_h = next((inf["height"] for inf in infos if inf["height"] > 0), 720)
+                    target_w = max(2, (first_w // 2) * 2)
+                    target_h = max(2, (first_h // 2) * 2)
+                    any_audio = any(inf["has_audio"] for inf in infos)
+
+                    filter_parts = []
+                    concat_refs = []
+                    for i in range(n):
+                        filter_parts.append(
+                            f"[{i}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]"
+                        )
+                        if any_audio:
+                            if infos[i]["has_audio"]:
+                                filter_parts.append(
+                                    f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}]"
+                                )
+                            else:
+                                dur = max(0.1, durations[i] or 1.0)
+                                filter_parts.append(
+                                    f"anullsrc=r=48000:cl=stereo,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[a{i}]"
+                                )
+                            concat_refs.append(f"[v{i}][a{i}]")
+                        else:
+                            concat_refs.append(f"[v{i}]")
+
+                    extra = ["-movflags", "+faststart"] if target_format in (FileFormat.MP4, FileFormat.MOV) else []
+                    if any_audio:
+                        fcomplex = ";".join(filter_parts) + f";{''.join(concat_refs)}concat=n={n}:v=1:a=1[outv][outa]"
+                        args = [
+                            *input_args,
+                            "-filter_complex",
+                            fcomplex,
+                            "-map",
+                            "[outv]",
+                            "-map",
+                            "[outa]",
+                            "-c:v",
+                            "libx264",
+                            "-crf",
+                            "18",
+                            "-pix_fmt",
+                            "yuv420p",
+                            "-c:a",
+                            "aac",
+                            "-b:a",
+                            "192k",
+                            *extra,
+                            str(tmp),
+                        ]
+                    else:
+                        fcomplex = ";".join(filter_parts) + f";{''.join(concat_refs)}concat=n={n}:v=1:a=0[outv]"
+                        args = [
+                            *input_args,
+                            "-filter_complex",
+                            fcomplex,
+                            "-map",
+                            "[outv]",
+                            "-c:v",
+                            "libx264",
+                            "-crf",
+                            "18",
+                            "-pix_fmt",
+                            "yuv420p",
+                            "-an",
+                            *extra,
+                            str(tmp),
+                        ]
                 run_ffmpeg_with_progress(args, total_dur, cancel_event, progress_cb)
 
         if progress_cb:

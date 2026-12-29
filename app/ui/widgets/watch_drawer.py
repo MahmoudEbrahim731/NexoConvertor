@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -58,13 +59,21 @@ class WatchDrawerWidget(QFrame):
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
+        def _pin_h(widget: QWidget) -> None:
+            widget.setMinimumHeight(34)
+            pol = widget.sizePolicy()
+            pol.setVerticalPolicy(QSizePolicy.Policy.Fixed)
+            widget.setSizePolicy(pol)
+
         layout.addWidget(QLabel("Input Folder:"))
         in_row = QHBoxLayout()
         self._in_edit = QLineEdit()
         self._in_edit.setReadOnly(True)
         self._in_edit.setPlaceholderText("Choose folder to watch...")
+        _pin_h(self._in_edit)
         in_row.addWidget(self._in_edit, stretch=1)
         in_btn = QPushButton("Browse")
+        _pin_h(in_btn)
         in_btn.clicked.connect(self._pick_input)
         in_row.addWidget(in_btn)
         layout.addLayout(in_row)
@@ -74,8 +83,10 @@ class WatchDrawerWidget(QFrame):
         self._out_edit = QLineEdit()
         self._out_edit.setReadOnly(True)
         self._out_edit.setPlaceholderText("Same as watched folder")
+        _pin_h(self._out_edit)
         out_row.addWidget(self._out_edit, stretch=1)
         out_btn = QPushButton("Browse")
+        _pin_h(out_btn)
         out_btn.clicked.connect(self._pick_output)
         out_row.addWidget(out_btn)
         layout.addLayout(out_row)
@@ -83,6 +94,7 @@ class WatchDrawerWidget(QFrame):
         fmt_row = QHBoxLayout()
         fmt_row.addWidget(QLabel("Target:"))
         self._fmt_combo = QComboBox()
+        _pin_h(self._fmt_combo)
         for fmt in (
             FileFormat.MD,
             FileFormat.PDF,

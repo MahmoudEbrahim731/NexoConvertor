@@ -21,6 +21,10 @@ class AppSettings:
     watch_folder_output: str = ""
     watch_folder_target: str = "md"
     max_workers: int = 3
+    default_output_folder: str = ""
+    remember_output_dir: bool = False
+    last_output_dir: str = ""
+    output_naming_pattern: str = "{name}"
 
 
 class SettingsStore:
@@ -67,6 +71,25 @@ class Preset:
     force_ocr: bool = False
     ocr_language: str = "ara+eng"
     include_source_headers: bool = False
+    # v1.1.0 Expanded Preset fields (100% backward-compatible with v1.0.0 presets; zero passwords stored)
+    pdf_split_mode: str = "none"
+    pdf_split_every_n: int = 1
+    pdf_split_ranges: str = ""
+    pdf_rotate_degrees: int = 0
+    pdf_searchable_ocr: bool = False
+    pdf_target_dpi: int = 0
+    pdf_grayscale: bool = False
+    pdf_strip_metadata: bool = False
+    pdf_watermark_text: str = ""
+    pdf_add_page_numbers: bool = False
+    pdf_remove_password: bool = False
+    image_strip_exif: bool = False
+    image_quality_override: int = 0
+    png_quantize_8bit: bool = False
+    csv_delimiter: str = ","
+    csv_utf8_bom: bool = True
+    json_format: str = "pretty"
+    output_naming_pattern: str = "{name}"
     builtin: bool = False
 
 

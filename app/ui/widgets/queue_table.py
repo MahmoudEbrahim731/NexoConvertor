@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -20,9 +20,54 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+import shiboken6
 
+from app.core.converters.base import ConversionError
 from app.core.models import FileFormat, ItemStatus, QueueItem
+from app.core.page_range import parse_page_range
 from app.ui.widgets.drop_zone import expand_dropped_paths
+
+
+def _probe_pdf_page_count(path: Path) -> int:
+    """Return page count for unencrypted PDFs cleanly (0 if encrypted/corrupt/non-PDF)."""
+    try:
+        import pymupdf
+
+        with pymupdf.open(path) as doc:
+            return 0 if doc.needs_pass else len(doc)
+    except Exception:
+        return 0
+
+
+class _PageCountBridge(QObject):
+    """Signal bridge delivering off-thread PDF page counts safely back to the Qt GUI thread."""
+
+    page_count_ready = Signal(object, int)
+
+
+class _PdfPageCountRunnable(QRunnable):
+    """Background worker that probes PDF page count off the GUI thread (UX-05)."""
+
+    def __init__(self, path: Path, bridge: _PageCountBridge) -> None:
+        super().__init__()
+        self._path = path
+        self._bridge = bridge
+
+    def run(self) -> None:
+        count = _probe_pdf_page_count(self._path)
+        if shiboken6.isValid(self._bridge):
+            try:
+                self._bridge.page_count_ready.emit(self._path, count)
+            except RuntimeError:
+                pass
+
+
+def _format_size_delta(in_bytes: int, out_bytes: int) -> str:
+    if in_bytes <= 0 or out_bytes <= 0:
+        return ""
+    pct = round(((out_bytes - in_bytes) / in_bytes) * 100)
+    sign = "+" if pct > 0 else ""
+    return f"{_format_size(in_bytes)} → {_format_size(out_bytes)} ({sign}{pct}%)"
 
 
 def _format_size(size_bytes: int) -> str:
@@ -87,7 +132,16 @@ class ReorderableTableWidget(QTableWidget):
 class _QueueRowWidgets:
     """Holds live references to a single queued row's card, progress bar, status label & controls."""
 
-    __slots__ = ("card", "progress_bar", "status_lbl", "pages_edit", "remove_btn")
+    __slots__ = (
+        "card",
+        "progress_bar",
+        "status_lbl",
+        "pages_edit",
+        "page_count_pill",
+        "remove_btn",
+        "size_delta_lbl",
+        "reveal_btn",
+    )
 
     def __init__(
         self,
@@ -95,20 +149,28 @@ class _QueueRowWidgets:
         progress_bar: QProgressBar,
         status_lbl: QLabel,
         pages_edit: QLineEdit | None,
+        page_count_pill: QLabel | None,
         remove_btn: QPushButton,
+        size_delta_lbl: QLabel,
+        reveal_btn: QPushButton,
     ) -> None:
         self.card = card
         self.progress_bar = progress_bar
         self.status_lbl = status_lbl
         self.pages_edit = pages_edit
+        self.page_count_pill = page_count_pill
         self.remove_btn = remove_btn
+        self.size_delta_lbl = size_delta_lbl
+        self.reveal_btn = reveal_btn
 
 
 class QueuePanelWidget(QWidget):
     """Displays the ordered file queue as sleek rounded cards with drag-reorder, badges & inline PDF Pages."""
 
     queue_changed = Signal()
+    queue_cleared = Signal()
     preview_requested = Signal(object)
+    reveal_output_requested = Signal(object)
     add_files_clicked = Signal()
     add_folder_clicked = Signal()
     external_paths_dropped = Signal(list)
@@ -119,6 +181,8 @@ class QueuePanelWidget(QWidget):
         self._items: list[QueueItem] = []
         self._row_refs: list[_QueueRowWidgets] = []
         self._busy = False
+        self._page_count_bridge = _PageCountBridge(self)
+        self._page_count_bridge.page_count_ready.connect(self._on_pdf_page_count_ready)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -209,6 +273,59 @@ class QueuePanelWidget(QWidget):
                 return item.page_range.strip()
         return ""
 
+    def per_file_page_ranges(self) -> dict[str, str]:
+        """Return mapping of str(resolved_path) -> inline page range for every PDF with a range (FIX-20)."""
+        out: dict[str, str] = {}
+        for item in self._items:
+            if item.file_format == FileFormat.PDF and item.page_range.strip():
+                out[str(item.source_path)] = item.page_range.strip()
+        return out
+
+    def per_file_page_rotations(self) -> dict[str, dict[int, int]]:
+        """Return mapping of str(resolved_path) -> {1-based page: degrees} for PDFs edited in preview (UX-02)."""
+        out: dict[str, dict[int, int]] = {}
+        for item in self._items:
+            if item.file_format == FileFormat.PDF and item.page_rotations:
+                out[str(item.source_path)] = dict(item.page_rotations)
+        return out
+
+    def set_item_page_edits(self, path: Path, page_range: str, rotations: dict[int, int]) -> None:
+        """Sync page selection & rotations returned from QuickPreviewDialog back to the queue row (UX-02)."""
+        resolved = path.resolve()
+        for idx, item in enumerate(self._items):
+            if item.source_path == resolved:
+                item.page_range = page_range.strip()
+                item.page_rotations = dict(rotations)
+                if idx < len(self._row_refs) and self._row_refs[idx].pages_edit is not None:
+                    pe = self._row_refs[idx].pages_edit
+                    pe.blockSignals(True)
+                    pe.setText(item.page_range)
+                    pe.blockSignals(False)
+                    self._validate_pages_edit(idx, item.page_range)
+                self.pdf_page_range_changed.emit(self.first_inline_page_range())
+                return
+
+    def failed_paths(self) -> list[Path]:
+        """Return source paths of items that failed in the last batch (UX-01)."""
+        return [item.source_path for item in self._items if item.status == ItemStatus.FAILED]
+
+    def keep_only_paths(self, paths: list[Path]) -> None:
+        """Filter queue to keep only the specified paths (used by Retry Failed, UX-01)."""
+        keep = {p.resolve() for p in paths}
+        self._items = [item for item in self._items if item.source_path in keep]
+        self._rebuild_table()
+        self.queue_changed.emit()
+
+    def has_invalid_page_ranges(self) -> bool:
+        """Return True if any PDF row currently has an out-of-bounds or invalid page range (UX-05)."""
+        for item in self._items:
+            if item.file_format == FileFormat.PDF and item.page_count > 0 and item.page_range.strip():
+                try:
+                    parse_page_range(item.page_range, item.page_count)
+                except (ValueError, ConversionError):
+                    return True
+        return False
+
     def set_busy(self, busy: bool) -> None:
         self._busy = busy
         for btn in (self._add_files_btn, self._add_folder_btn, self._up_btn, self._down_btn, self._clear_btn):
@@ -222,6 +339,7 @@ class QueuePanelWidget(QWidget):
     def add_paths(self, paths: list[Path]) -> int:
         existing = {item.source_path.resolve() for item in self._items}
         added = 0
+        pdfs_to_probe: list[Path] = []
         for p in paths:
             try:
                 resolved = p.resolve()
@@ -238,15 +356,37 @@ class QueuePanelWidget(QWidget):
                     source_path=resolved,
                     file_format=fmt,
                     size_bytes=size_bytes,
+                    page_count=0,
                 )
             )
+            if fmt == FileFormat.PDF:
+                pdfs_to_probe.append(resolved)
             existing.add(resolved)
             added += 1
 
         if added:
             self._rebuild_table()
             self.queue_changed.emit()
+            pool = QThreadPool.globalInstance()
+            for pdf_path in pdfs_to_probe:
+                pool.start(_PdfPageCountRunnable(pdf_path, self._page_count_bridge))
         return added
+
+    def _on_pdf_page_count_ready(self, path: Path, count: int) -> None:
+        """Update PDF page-count pill & range validation once off-thread probe completes."""
+        if not shiboken6.isValid(self) or count <= 0:
+            return
+        for idx, item in enumerate(self._items):
+            if item.source_path == path:
+                item.page_count = count
+                if idx < len(self._row_refs):
+                    ref = self._row_refs[idx]
+                    if ref.page_count_pill is not None and shiboken6.isValid(ref.page_count_pill):
+                        ref.page_count_pill.setText(f"{count} pp")
+                        ref.page_count_pill.setVisible(True)
+                    if item.page_range:
+                        self._validate_pages_edit(idx, item.page_range)
+                break
 
     def remove_row(self, row: int) -> None:
         if self._busy or not (0 <= row < len(self._items)):
@@ -261,11 +401,14 @@ class QueuePanelWidget(QWidget):
             self.remove_row(row)
 
     def clear_queue(self) -> None:
-        if self._busy or not self._items:
+        if self._busy:
             return
+        had_items = bool(self._items)
         self._items.clear()
-        self._rebuild_table()
-        self.queue_changed.emit()
+        if had_items:
+            self._rebuild_table()
+            self.queue_changed.emit()
+        self.queue_cleared.emit()
 
     def move_selected_up(self) -> None:
         row = self.table.currentRow()
@@ -281,6 +424,8 @@ class QueuePanelWidget(QWidget):
         for item in self._items:
             item.status = ItemStatus.PENDING
             item.progress = 0
+            item.output_path = None
+            item.output_size_bytes = 0
             item.error_message = ""
         self._rebuild_table()
 
@@ -296,19 +441,35 @@ class QueuePanelWidget(QWidget):
             ref.status_lbl.setText(stage if "OCR" in stage else f"{percent}%")
             ref.card.setToolTip(stage)
 
-    def mark_item_finished(self, row: int, success: bool, error_message: str = "") -> None:
+    def mark_item_finished(
+        self,
+        row: int,
+        success: bool,
+        error_message: str = "",
+        output_path: Path | None = None,
+        input_bytes: int = 0,
+        output_bytes: int = 0,
+    ) -> None:
         if not (0 <= row < len(self._items)):
             return
         item = self._items[row]
         item.status = ItemStatus.DONE if success else ItemStatus.FAILED
         item.progress = 100 if success else 0
         item.error_message = error_message
+        item.output_path = output_path if success else None
+        item.output_size_bytes = output_bytes if success else 0
         if row < len(self._row_refs):
             ref = self._row_refs[row]
             ref.progress_bar.setValue(100 if success else 0)
             ref.status_lbl.setText("Done" if success else "Failed")
             if error_message:
                 ref.card.setToolTip(error_message)
+            # UX-01: Per-row real-time size delta pill
+            delta_txt = _format_size_delta(input_bytes or item.size_bytes, output_bytes) if success else ""
+            ref.size_delta_lbl.setText(delta_txt)
+            ref.size_delta_lbl.setVisible(bool(delta_txt))
+            # UX-06: Per-row Reveal Output button
+            ref.reveal_btn.setVisible(success and output_path is not None)
 
     def _handle_row_moved(self, src_row: int, dst_row: int) -> None:
         if self._busy or src_row == dst_row:
@@ -337,9 +498,32 @@ class QueuePanelWidget(QWidget):
                 ref.card.style().unpolish(ref.card)
                 ref.card.style().polish(ref.card)
 
+    def _validate_pages_edit(self, row: int, text: str) -> None:
+        """Live PDF page range validation (UX-05)."""
+        if not (0 <= row < len(self._items)) or row >= len(self._row_refs):
+            return
+        item = self._items[row]
+        pe = self._row_refs[row].pages_edit
+        if pe is None:
+            return
+        is_invalid = False
+        tip = "PDF page range (e.g. 1-5, 8, 12-15)"
+        if item.page_count > 0 and text.strip():
+            try:
+                parse_page_range(text.strip(), item.page_count)
+            except (ValueError, ConversionError) as exc:
+                is_invalid = True
+                tip = f"Invalid range for {item.page_count}-page PDF: {exc}"
+        if pe.property("invalid") != is_invalid:
+            pe.setProperty("invalid", is_invalid)
+            pe.style().unpolish(pe)
+            pe.style().polish(pe)
+        pe.setToolTip(tip)
+
     def _on_inline_pages_changed(self, row: int, text: str) -> None:
         if 0 <= row < len(self._items):
             self._items[row].page_range = text.strip()
+            self._validate_pages_edit(row, text)
             self.pdf_page_range_changed.emit(self.first_inline_page_range())
 
     def _rebuild_table(self, selected_row: int | None = None) -> None:
@@ -403,11 +587,20 @@ class QueuePanelWidget(QWidget):
             info_col.addWidget(size_lbl)
             card_layout.addLayout(info_col, stretch=1)
 
-            # Optional inline PDF Pages input
+            # Optional inline PDF Page-Count Pill + Pages input (UX-05)
             pages_edit: QLineEdit | None = None
+            page_count_pill: QLabel | None = None
             if item.file_format == FileFormat.PDF:
+                page_count_pill = QLabel(f"{item.page_count} pp" if item.page_count > 0 else "")
+                page_count_pill.setObjectName("pageCountPill")
+                page_count_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                page_count_pill.setVisible(item.page_count > 0)
+                page_count_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                card_layout.addWidget(page_count_pill)
+
                 pages_edit = QLineEdit(item.page_range)
                 pages_edit.setObjectName("inlinePagesEdit")
+                pages_edit.setProperty("invalid", False)
                 pages_edit.setPlaceholderText("Pages: All")
                 pages_edit.setToolTip("PDF page range (e.g. 1-5, 8, 12-15)")
                 pages_edit.setFixedWidth(104)
@@ -415,6 +608,18 @@ class QueuePanelWidget(QWidget):
                 pages_edit.setEnabled(not self._busy)
                 pages_edit.textChanged.connect(lambda txt, r=idx: self._on_inline_pages_changed(r, txt))
                 card_layout.addWidget(pages_edit)
+
+            # UX-01: Per-row real-time size delta pill
+            delta_txt = (
+                _format_size_delta(item.size_bytes, item.output_size_bytes)
+                if item.status == ItemStatus.DONE and item.output_size_bytes > 0
+                else ""
+            )
+            size_delta_lbl = QLabel(delta_txt)
+            size_delta_lbl.setObjectName("sizeDeltaPill")
+            size_delta_lbl.setVisible(bool(delta_txt))
+            size_delta_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            card_layout.addWidget(size_delta_lbl)
 
             # Slim 6px progress bar + compact status label
             prog_col = QVBoxLayout()
@@ -429,11 +634,22 @@ class QueuePanelWidget(QWidget):
             bar.setRange(0, 100)
             bar.setValue(item.progress)
             bar.setTextVisible(False)
-            bar.setFixedWidth(112)
+            bar.setFixedWidth(104)
             bar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             prog_col.addWidget(status_lbl)
             prog_col.addWidget(bar)
             card_layout.addLayout(prog_col)
+
+            # UX-06: Per-row Reveal Output action (visible on completed rows)
+            reveal_btn = QPushButton("↗")
+            reveal_btn.setObjectName("rowIconButton")
+            reveal_btn.setToolTip("Reveal output file in Explorer")
+            reveal_btn.setFixedSize(26, 26)
+            reveal_btn.setVisible(item.status == ItemStatus.DONE and item.output_path is not None)
+            reveal_btn.clicked.connect(
+                lambda _c=False, r=idx: self._emit_reveal_output(r)
+            )
+            card_layout.addWidget(reveal_btn)
 
             # Subtle View & Remove actions
             prev_btn = QPushButton("View")
@@ -452,7 +668,15 @@ class QueuePanelWidget(QWidget):
 
             wrap_layout.addWidget(card)
             self.table.setCellWidget(idx, 0, wrapper)
-            self._row_refs.append(_QueueRowWidgets(card, bar, status_lbl, pages_edit, rem_btn))
+            self._row_refs.append(
+                _QueueRowWidgets(card, bar, status_lbl, pages_edit, page_count_pill, rem_btn, size_delta_lbl, reveal_btn)
+            )
+            if pages_edit is not None and item.page_range:
+                self._validate_pages_edit(idx, item.page_range)
 
         if selected_row is not None and 0 <= selected_row < len(self._items):
             self.table.selectRow(selected_row)
+
+    def _emit_reveal_output(self, row: int) -> None:
+        if 0 <= row < len(self._items) and self._items[row].output_path is not None:
+            self.reveal_output_requested.emit(self._items[row].output_path)
