@@ -1,0 +1,41 @@
+# NexoConvertor — 100% Offline Windows Desktop Dependencies (Python 3.11+ / Windows 10 & 11)
+# Verified on Python 3.14.2 (Windows x64) with zero cloud APIs and zero external GTK/WeasyPrint DLLs.
+#
+# External Offline Binary Dependency (Media conversions & concatenation):
+#   - FFmpeg (`ffmpeg.exe` & `ffprobe.exe`): resolved automatically in priority order:
+#       1) Bundled `./bin/` alongside `main.py` or `sys._MEIPASS/bin/` in PyInstaller builds
+#       2) System `PATH`
+
+# --- Desktop UI & Native Vector / DirectWrite PDF Engine (Qt6 / HarfBuzz) ---
+PySide6>=6.8.0,<7.0.0
+
+# --- Document Processing & High-Fidelity Extraction ---
+# Note: Use `import pymupdf` (PyMuPDF 2.x deprecates `import fitz`).
+pymupdf>=1.25.0,<3.0.0
+pymupdf4llm>=0.0.17,<3.0.0
+# Note: Requires >=1.1.2 for `Document.iter_inner_content()` sequential Paragraph+Table ordering.
+python-docx>=1.1.2,<2.0.0
+Markdown>=3.7,<4.0.0
+markdownify>=0.14.1,<2.0.0
+beautifulsoup4>=4.12.3,<5.0.0
+striprtf>=0.0.28,<1.0.0
+
+# --- Arabic & Bidirectional RTL/LTR Text Support ---
+arabic-reshaper>=3.0.0,<4.0.0
+python-bidi>=0.6.0,<1.0.0
+
+# --- Tabular & Hierarchical Data ---
+pandas>=2.2.3,<3.0.0
+openpyxl>=3.1.5,<4.0.0
+lxml>=5.3.0,<7.0.0
+
+# --- Raster & Multi-Frame Imaging ---
+Pillow>=11.0.0,<13.0.0
+
+# --- Offline Bilingual OCR (Arabic + English via Tesseract & app/assets/tessdata/) ---
+pytesseract>=0.3.13,<1.0.0
+
+# --- Packaging & Automated Quality Assurance ---
+pyinstaller>=6.11.0,<7.0.0
+pytest>=8.3.0,<10.0.0
+pytest-qt>=4.4.0,<5.0.0

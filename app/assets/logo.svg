@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="NexoConvertor 3D Black Emblem">
+  <title>NexoConvertor</title>
+  <defs>
+    <!-- 3D Extruded Obsidian Depth Walls -->
+    <linearGradient id="wall-side" x1="148" y1="44" x2="468" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141820"/>
+      <stop offset="55%" stop-color="#0B0D12"/>
+      <stop offset="100%" stop-color="#050608"/>
+    </linearGradient>
+    <linearGradient id="wall-bottom" x1="44" y1="446" x2="468" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B0D11"/>
+      <stop offset="100%" stop-color="#030405"/>
+    </linearGradient>
+
+    <!-- Studio Anodized Black Front Surfaces -->
+    <linearGradient id="pillar-front" x1="256" y1="44" x2="256" y2="446" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2B303B"/>
+      <stop offset="48%" stop-color="#14171D"/>
+      <stop offset="100%" stop-color="#0A0C10"/>
+    </linearGradient>
+    <linearGradient id="diag-front" x1="60" y1="44" x2="442" y2="446" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#353B48"/>
+      <stop offset="50%" stop-color="#181C24"/>
+      <stop offset="100%" stop-color="#0C0E13"/>
+    </linearGradient>
+
+    <!-- Machined 3D Chamfer Bevels (ensures crisp 3D edge definition on dark wallpapers) -->
+    <linearGradient id="bevel-lit" x1="44" y1="44" x2="442" y2="446" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7A8499"/>
+      <stop offset="55%" stop-color="#535C6E"/>
+      <stop offset="100%" stop-color="#3E4554"/>
+    </linearGradient>
+    <linearGradient id="bevel-dark" x1="44" y1="44" x2="442" y2="446" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#181C23"/>
+      <stop offset="100%" stop-color="#07080B"/>
+    </linearGradient>
+
+    <!-- Folded-Ribbon Cast Depth Shadows onto Recessed Vertical Pillars -->
+    <linearGradient id="fold-shadow-left" x1="110" y1="138" x2="54" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="fold-shadow-right" x1="376" y1="354" x2="432" y2="314" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 1. Left Recessed Vertical Pillar (3D Extrusion + Machined Bevels + Cast Shadow) -->
+  <g id="left-pillar">
+    <polygon points="148,44 174,66 174,468 148,446" fill="url(#wall-side)"/>
+    <polygon points="44,446 148,446 174,468 70,468" fill="url(#wall-bottom)"/>
+    <polygon points="44,44 54,54 54,436 44,446" fill="url(#bevel-lit)"/>
+    <polygon points="44,446 54,436 138,436 148,446" fill="url(#bevel-dark)"/>
+    <polygon points="138,54 148,44 148,446 138,436" fill="url(#bevel-dark)"/>
+    <rect x="54" y="54" width="84" height="382" fill="url(#pillar-front)"/>
+    <polygon points="44,44 148,191 148,275 44,128" fill="url(#fold-shadow-left)"/>
+  </g>
+
+  <!-- 2. Right Recessed Vertical Pillar (3D Extrusion + Machined Bevels + Cast Shadow) -->
+  <g id="right-pillar">
+    <polygon points="442,44 468,66 468,468 442,446" fill="url(#wall-side)"/>
+    <polygon points="338,446 442,446 468,468 364,468" fill="url(#wall-bottom)"/>
+    <polygon points="338,44 442,44 432,54 348,54" fill="url(#bevel-lit)"/>
+    <polygon points="338,44 348,54 348,436 338,446" fill="url(#bevel-lit)"/>
+    <polygon points="432,54 442,44 442,446 432,436" fill="url(#bevel-dark)"/>
+    <rect x="348" y="54" width="84" height="382" fill="url(#pillar-front)"/>
+    <polygon points="338,218 442,366 442,446 338,299" fill="url(#fold-shadow-right)"/>
+  </g>
+
+  <!-- 3. Foreground Commanding 3D Diagonal Beam (Machined Obsidian Ribbon) -->
+  <g id="diagonal-ribbon">
+    <polygon points="158,44 184,66 468,468 442,446" fill="url(#wall-side)"/>
+    <polygon points="328,446 442,446 468,468 354,468" fill="url(#wall-bottom)"/>
+    <polygon points="44,44 158,44 153,54 63,54" fill="url(#bevel-lit)"/>
+    <polygon points="158,44 442,446 423,436 153,54" fill="url(#bevel-lit)"/>
+    <polygon points="44,44 63,54 333,436 328,446" fill="url(#bevel-dark)"/>
+    <polygon points="328,446 333,436 423,436 442,446" fill="url(#bevel-dark)"/>
+    <polygon points="63,54 153,54 423,436 333,436" fill="url(#diag-front)"/>
+    <line x1="108" y1="54" x2="378" y2="436" stroke="#5C667A" stroke-width="1.5" stroke-opacity="0.35"/>
+  </g>
+</svg>

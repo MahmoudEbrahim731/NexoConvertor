@@ -1,0 +1,32 @@
+# PyInstaller & Inno Setup build outputs
+build/
+dist/
+release/
+*.exe
+*.spec.bak
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python & pytest caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local logs & environment secrets
+logs/
+*.log
+.env
+.env.*
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
