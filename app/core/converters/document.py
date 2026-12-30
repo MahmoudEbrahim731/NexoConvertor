@@ -35,6 +35,7 @@ from app.core.text_fidelity import (
     encode_rtf_text,
     escape_md_cell,
     fix_pdf_arabic_text,
+    is_visually_reversed_arabic,
     read_text_lossless,
     restore_presentation_forms,
     text_to_rtf_unicode,
@@ -47,15 +48,34 @@ if TYPE_CHECKING:
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _UNICODE_BULLET_CHARS = "❑❏❐❒❖➢➤➔▪▫●○•■□◆◇▸►✓✔"
 _LIST_ITEM_RE = re.compile(
-    rf"^(?:(?:[-*]|(\d+[.)]))\s+|[{re.escape(_UNICODE_BULLET_CHARS)}]\s*)(.*)$"
+    rf"^(?:(?:[-*·]|(\d+[.)\-]))\s+|[{re.escape(_UNICODE_BULLET_CHARS)}]\s*)(.*)$"
 )
 _INLINE_BULLET_SPLIT_RE = re.compile(
     rf"(?:\s*[{re.escape(_UNICODE_BULLET_CHARS)}]\s*|\s*·(?=[A-Z\u0600-\u06FF]))"
 )
 _NUM_PUNCT_SPACE_RE = re.compile(r"(\d)\s+([.,])(?=\d|\s|$)")
+_SPLIT_PAREN_DIGITS_RE = re.compile(r"\(\s*(\d(?:\s+\d)+)\s*\)")
+_HEADING_KEYWORD_PROTECT_RE = re.compile(r"\b(?:Lecture|Chapter|Section|Example|Part|Unit)\b|\(\s*\d", re.IGNORECASE)
+_HEADING_NUM_CONT_RE = re.compile(r"^[\d\s()–—\-]+$")
+_EQUATION_OP_CHARS = frozenset("=×÷±∑√≤≥≈≠")
+_SUPERSCRIPT_MAP = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
+_SUPERSCRIPT_CANDIDATE_RE = re.compile(r"^[0-9+\-()a-zA-Z.,]{1,6}$")
 _ATTACH_LEFT_CHARS = frozenset(",.;:)]}%?!،؛؟")
 _ATTACH_RIGHT_CHARS = frozenset("([{«")
 _TABLE_SEP_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$")
+_ARABIC_LAM_CHARS = frozenset("\u0644\uFEDD\uFEDE\uFEDF\uFEE0")
+_ARABIC_ALEF_BASE_MAP: dict[str, str] = {
+    "\u0622": "آ", "\uFE81": "آ", "\uFE82": "آ",
+    "\u0623": "أ", "\uFE83": "أ", "\uFE84": "أ",
+    "\u0625": "إ", "\uFE87": "إ", "\uFE88": "إ",
+    "\u0627": "ا", "\uFE8D": "ا", "\uFE8E": "ا",
+}
+_ALEF_TO_LAM_ALEF_PF: dict[str, str] = {
+    "آ": "\uFEF5",
+    "أ": "\uFEF7",
+    "إ": "\uFEF9",
+    "ا": "\uFEFB",
+}
 _QT_PDF_LOCK = threading.Lock()
 
 
@@ -67,6 +87,7 @@ class DocBlock:
     rows: list[list[str]] = field(default_factory=list)
     direction: Literal["rtl", "ltr"] = "ltr"
     md_text: str = ""
+    list_marker: str = ""
     image_bytes: bytes | None = None
     image_mime: str = ""
 
@@ -142,22 +163,164 @@ def open_pdf_checked(src: Path, password: str | None = None) -> pymupdf.Document
     return doc
 
 
-def _join_visual_spans(spans: list[tuple[float, float, float, str]]) -> str:
-    """Join horizontally sorted (x0, x1, size, text) spans on one baseline without mid-word spaces."""
+def _normalize_split_parens(text: str) -> str:
+    """Collapse stray spaces inside parenthesized pure-digit groups (e.g. 'Lecture (1 1)' -> 'Lecture (11)')."""
+    return _SPLIT_PAREN_DIGITS_RE.sub(lambda m: "(" + re.sub(r"\s+", "", m.group(1)) + ")", text)
+
+
+def _format_superscript_token(raw: str) -> str:
+    stripped = raw.strip()
+    if stripped and all(ch in "0123456789+-" for ch in stripped):
+        return stripped.translate(_SUPERSCRIPT_MAP)
+    return f"^{stripped}"
+
+
+def _is_arabic_span(text: str) -> bool:
+    return any(
+        0x0600 <= ord(c) <= 0x06FF or 0xFB50 <= ord(c) <= 0xFDFF or 0xFE70 <= ord(c) <= 0xFEFE
+        for c in text
+    )
+
+
+def _reconstruct_arabic_span_from_rawdict(span: dict[str, Any]) -> str:
+    """Reconstruct a rawdict span preserving Lam-Alef ligatures from shared/zero-width or visual-RTL glyph geometry."""
+    chars = span.get("chars")
+    if not chars:
+        return str(span.get("text", ""))
+
+    # Determine whether non-space characters advance right-to-left (logical RTL span in PDF)
+    non_space = [c for c in chars if str(c.get("c", "")).strip()]
+    is_rtl_span = (
+        len(non_space) >= 2
+        and float(non_space[0]["bbox"][0]) > float(non_space[-1]["bbox"][0]) + 0.5
+    )
+
+    out: list[str] = []
+    i = 0
+    n = len(chars)
+    while i < n:
+        c1 = chars[i]
+        ch1 = str(c1.get("c", ""))
+        if i + 1 < n:
+            c2 = chars[i + 1]
+            ch2 = str(c2.get("c", ""))
+            c1_is_lam = ch1 in _ARABIC_LAM_CHARS
+            c2_is_lam = ch2 in _ARABIC_LAM_CHARS
+            c1_alef = _ARABIC_ALEF_BASE_MAP.get(ch1)
+            c2_alef = _ARABIC_ALEF_BASE_MAP.get(ch2)
+
+            if (c1_is_lam and c2_alef) or (c1_alef and c2_is_lam):
+                b1 = c1.get("bbox", (0.0, 0.0, 0.0, 0.0))
+                b2 = c2.get("bbox", (0.0, 0.0, 0.0, 0.0))
+                x0_1, x1_1 = float(b1[0]), float(b1[2])
+                x0_2, x1_2 = float(b2[0]), float(b2[2])
+                w1 = x1_1 - x0_1
+                w2 = x1_2 - x0_2
+                same_glyph = (
+                    w2 <= 0.15
+                    or w1 <= 0.15
+                    or (abs(x0_1 - x0_2) <= 0.5 and abs(x1_1 - x1_2) <= 0.5)
+                )
+                cx1 = (x0_1 + x1_1) / 2.0
+                cx2 = (x0_2 + x1_2) / 2.0
+                visual_la_in_rtl = is_rtl_span and bool(c1_alef) and c2_is_lam and (cx1 < cx2 - 0.5)
+                if same_glyph or visual_la_in_rtl:
+                    alef_base = c1_alef or c2_alef or "ا"
+                    out.append(_ALEF_TO_LAM_ALEF_PF[alef_base])
+                    i += 2
+                    continue
+        out.append(ch1)
+        i += 1
+    return "".join(out)
+
+
+def _join_visual_spans(
+    spans: list[tuple[float, float, float, str]] | list[tuple[float, float, float, float, int, str]]
+) -> str:
+    """Join horizontally sorted spans on one baseline with RTL ordering & superscript preservation."""
     if not spans:
         return ""
-    spans.sort(key=lambda s: s[0])
+
+    # Normalize to 6-tuples: (x0, x1, size, baseline_y, flags, text)
+    norm_spans: list[tuple[float, float, float, float | None, int, str]] = []
+    for item in spans:
+        if len(item) == 6:
+            x0, x1, size, by, flags, txt = item  # type: ignore[misc]
+            norm_spans.append((float(x0), float(x1), float(size), float(by), int(flags), str(txt)))
+        else:
+            x0, x1, size, txt = item  # type: ignore[misc]
+            norm_spans.append((float(x0), float(x1), float(size), None, 0, str(txt)))
+
+    # Detect logical-order RTL Arabic line with multiple spans placed right-to-left on the page
+    raw_combined = " ".join(s[5] for s in norm_spans if s[5].strip())
+    is_logical_rtl = (
+        len(norm_spans) > 1
+        and detect_direction(raw_combined) == "rtl"
+        and not is_visually_reversed_arabic(raw_combined)
+    )
+
+    if is_logical_rtl:
+        # Sort spans right-to-left by x1, keeping contiguous LTR-only sub-runs left-to-right
+        rtl_sorted = sorted(norm_spans, key=lambda s: -s[1])
+        ordered: list[tuple[float, float, float, float | None, int, str]] = []
+        i = 0
+        while i < len(rtl_sorted):
+            if not _is_arabic_span(rtl_sorted[i][5]):
+                j = i + 1
+                while j < len(rtl_sorted) and not _is_arabic_span(rtl_sorted[j][5]):
+                    j += 1
+                ordered.extend(sorted(rtl_sorted[i:j], key=lambda s: s[0]))
+                i = j
+            else:
+                ordered.append(rtl_sorted[i])
+                i += 1
+    else:
+        ordered = sorted(norm_spans, key=lambda s: s[0])
+
     parts: list[str] = []
+    prev_x0: float | None = None
     prev_x1: float | None = None
     prev_size: float = 10.0
+    prev_by: float | None = None
     prev_text: str = ""
 
-    for x0, x1, size, raw_text in spans:
+    for x0, x1, size, by, flags, raw_text in ordered:
         text = raw_text
         if not text:
             continue
-        if prev_x1 is not None:
-            gap = x0 - prev_x1
+
+        # Detect superscript span (PyMuPDF superscript flag OR upward baseline shift + smaller size)
+        stripped_tok = text.strip()
+        is_sup = False
+        if (
+            not is_logical_rtl
+            and prev_x1 is not None
+            and stripped_tok
+            and _SUPERSCRIPT_CANDIDATE_RE.match(stripped_tok)
+            and prev_text
+            and (prev_text[-1].isdigit() or prev_text[-1] in ")]" or prev_text[-1].isalpha())
+            and (x0 - prev_x1) <= max(4.0, 0.45 * prev_size)
+        ):
+            by_shifted = (
+                by is not None
+                and prev_by is not None
+                and size <= prev_size * 0.82
+                and by < (prev_by - prev_size * 0.16)
+            )
+            if (flags & 1) or by_shifted:
+                is_sup = True
+
+        if is_sup:
+            sup_str = _format_superscript_token(stripped_tok)
+            parts.append(sup_str)
+            prev_x0 = x0
+            prev_x1 = x1
+            prev_text = sup_str
+            # Keep prev_size and prev_by at the base token's metrics
+            continue
+
+        if prev_x1 is not None and prev_x0 is not None:
+            gap = (prev_x0 - x1) if is_logical_rtl else (x0 - prev_x1)
             min_sz = max(4.0, min(prev_size, size))
             needs_space = (
                 not prev_text[-1].isspace()
@@ -169,8 +332,10 @@ def _join_visual_spans(spans: list[tuple[float, float, float, str]]) -> str:
             if needs_space:
                 parts.append(" ")
         parts.append(text)
+        prev_x0 = x0
         prev_x1 = x1
         prev_size = size
+        prev_by = by
         prev_text = text
 
     joined = "".join(parts)
@@ -178,6 +343,7 @@ def _join_visual_spans(spans: list[tuple[float, float, float, str]]) -> str:
     joined = re.sub(r"([(\[{«])\s+", r"\1", joined)
     joined = re.sub(r"\s+([)\]}»])", r"\1", joined)
     joined = _NUM_PUNCT_SPACE_RE.sub(r"\1\2", joined)
+    joined = _normalize_split_parens(joined)
     return fix_pdf_arabic_text(joined)
 
 
@@ -192,8 +358,10 @@ def _extract_cell_text_clean(page: pymupdf.Page, cell_bbox: tuple[float, float, 
         return ""
 
     clip_rect = pymupdf.Rect(cx0, cy0, cx1, cy1)
-    cdict = page.get_text("dict", clip=clip_rect)
-    raw_spans: list[tuple[float, float, float, float, str]] = []
+    clip_plain = page.get_text("text", clip=clip_rect)
+    use_raw = _is_arabic_span(clip_plain)
+    cdict = page.get_text("rawdict" if use_raw else "dict", clip=clip_rect)
+    raw_spans: list[tuple[float, float, float, float, int, str]] = []
     sizes: list[float] = []
 
     for b in cdict.get("blocks", []):
@@ -201,14 +369,15 @@ def _extract_cell_text_clean(page: pymupdf.Page, cell_bbox: tuple[float, float, 
             continue
         for line in b.get("lines", []):
             for span in line.get("spans", []):
-                txt = span.get("text", "")
+                txt = _reconstruct_arabic_span_from_rawdict(span) if use_raw else span.get("text", "")
                 if not txt or not txt.strip():
                     continue
                 sx0, sy0, sx1, sy1 = (float(v) for v in span.get("bbox", (cx0, cy0, cx1, cy1)))
                 origin = span.get("origin")
                 baseline_y = float(origin[1]) if origin and len(origin) >= 2 else (sy0 + sy1) / 2.0
                 sz = float(span.get("size", 10.0))
-                raw_spans.append((baseline_y, sx0, sx1, sz, txt))
+                fl = int(span.get("flags", 0))
+                raw_spans.append((baseline_y, sx0, sx1, sz, fl, txt))
                 sizes.append(sz)
 
     if not raw_spans:
@@ -218,12 +387,12 @@ def _extract_cell_text_clean(page: pymupdf.Page, cell_bbox: tuple[float, float, 
     y_tol = max(3.5, 0.35 * med_size)
 
     raw_spans.sort(key=lambda s: (s[0], s[1]))
-    line_groups: list[tuple[float, list[tuple[float, float, float, str]]]] = []
-    for by, sx0, sx1, sz, txt in raw_spans:
+    line_groups: list[tuple[float, list[tuple[float, float, float, float, int, str]]]] = []
+    for by, sx0, sx1, sz, fl, txt in raw_spans:
         if line_groups and abs(by - line_groups[-1][0]) <= y_tol:
-            line_groups[-1][1].append((sx0, sx1, sz, txt))
+            line_groups[-1][1].append((sx0, sx1, sz, by, fl, txt))
         else:
-            line_groups.append((by, [(sx0, sx1, sz, txt)]))
+            line_groups.append((by, [(sx0, sx1, sz, by, fl, txt)]))
 
     lines_out: list[str] = []
     for _by, group in line_groups:
@@ -324,47 +493,296 @@ def _join_heading_fragments(first: str, second: str) -> str:
     a = first.rstrip()
     b = second.lstrip()
     if not a:
-        return b
+        return _normalize_split_parens(b)
     if not b:
-        return a
+        return _normalize_split_parens(a)
     if a[-1] in _ATTACH_RIGHT_CHARS or b[0] in _ATTACH_LEFT_CHARS:
-        return f"{a}{b}"
-    return f"{a} {b}"
+        return _normalize_split_parens(f"{a}{b}")
+    return _normalize_split_parens(f"{a} {b}")
+
+
+def _is_valid_heading_candidate(lines_text: list[str], full_text: str) -> bool:
+    """Guard against promoting bullet items, equations, or predominantly numeric lines to headings."""
+    if not lines_text or not full_text.strip():
+        return False
+    first_ln = lines_text[0].lstrip()
+    if _LIST_ITEM_RE.match(first_ln):
+        return False
+    if first_ln and first_ln[0] in _UNICODE_BULLET_CHARS:
+        return False
+    if any(ch in _EQUATION_OP_CHARS for ch in full_text):
+        return False
+    non_space = [ch for ch in full_text if not ch.isspace()]
+    if not non_space:
+        return False
+    num_math = sum(1 for ch in non_space if ch.isdigit() or ch in "%+-−*/^.,()[]")
+    alpha_words = re.findall(r"[A-Za-z\u0600-\u06FF]{3,}", full_text)
+    if (num_math / len(non_space)) >= 0.45 and len(alpha_words) < 2:
+        return False
+    return True
+
+
+def _is_short_axis_fragment(blk: DocBlock, fsize: float = 10.0, body_size: float = 11.0) -> bool:
+    """Return True if a standalone non-heading, body-sized block looks like a 1–2 char chart axis label."""
+    if blk.kind != "paragraph":
+        return False
+    if fsize >= body_size * 1.15:
+        return False
+    txt = blk.text.strip()
+    if not txt or "\n" in txt:
+        return False
+    if _HEADING_KEYWORD_PROTECT_RE.search(txt):
+        return False
+    if any(0x0600 <= ord(c) <= 0x06FF for c in txt):
+        return False
+    if len(txt) <= 2:
+        return True
+    # Also allow 3-char axis/formula tick fragments without real 3-letter words (e.g. 'E(r', '0.5', '10%')
+    if len(txt) <= 3 and not re.search(r"[A-Za-z]{3}", txt):
+        return True
+    return False
+
+
+def _filter_vector_axis_noise(
+    items: list[tuple[float, float, float, float, float, DocBlock]],
+    body_size: float = 11.0,
+) -> list[tuple[float, float, float, float, float, DocBlock]]:
+    """Drop vertically distributed runs (>=4) of 1–2 char vector chart axis labels outside headings/tables."""
+    if len(items) < 4:
+        return items
+    out: list[tuple[float, float, float, float, float, DocBlock]] = []
+    i = 0
+    n = len(items)
+    while i < n:
+        if _is_short_axis_fragment(items[i][5], items[i][4], body_size):
+            j = i + 1
+            while j < n and _is_short_axis_fragment(items[j][5], items[j][4], body_size):
+                j += 1
+            run = items[i:j]
+            y_span = max(r[0] for r in run) - min(r[0] for r in run)
+            prev_is_same_row_heading = (
+                bool(out)
+                and out[-1][5].kind == "heading"
+                and abs(run[0][0] - out[-1][0]) <= max(8.0, out[-1][4] * 0.9)
+            )
+            next_is_same_row_heading = (
+                j < n
+                and items[j][5].kind == "heading"
+                and abs(items[j][0] - run[-1][0]) <= max(8.0, items[j][4] * 0.9)
+            )
+            # Drop only vertically scattered chart axis runs (>=4 items spanning >20pt vertically, never title rows)
+            if len(run) >= 4 and y_span > 20.0 and not (prev_is_same_row_heading or next_is_same_row_heading):
+                i = j
+                continue
+            out.extend(run)
+            i = j
+        else:
+            out.append(items[i])
+            i += 1
+    return out
+
+
+def _extract_horizontal_rules(
+    page: pymupdf.Page,
+    table_bboxes: list[tuple[float, float, float, float]],
+) -> list[tuple[float, float, float, float]]:
+    """Extract thin horizontal vector fraction rules outside tables from page drawings."""
+    rules: list[tuple[float, float, float, float]] = []
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return rules
+    for d in drawings:
+        rect = d.get("rect")
+        if rect is None:
+            continue
+        x0, y0, x1, y1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
+        w = x1 - x0
+        h = y1 - y0
+        if 8.0 <= w <= 260.0 and h <= 2.5:
+            rb = (x0, y0, x1, y1)
+            if not any(_bbox_overlap_ratio(rb, tb) > 0.5 for tb in table_bboxes):
+                rules.append(rb)
+    return rules
+
+
+def _is_math_fraction_term(txt: str) -> bool:
+    s = txt.strip()
+    if not s or len(s) > 45 or "\n" in s:
+        return False
+    # Must contain at least one digit or math variable/operator, and not look like a full prose sentence
+    words = re.findall(r"[A-Za-z]{4,}", s)
+    if len(words) >= 3:
+        return False
+    return bool(re.search(r"[0-9+\-−×÷()^²³]", s))
+
+
+def _wrap_fraction_term(s: str) -> str:
+    s = s.strip()
+    if any(op in s for op in ("+", "-", "−")) and not (s.startswith("(") and s.endswith(")")):
+        return f"({s})"
+    return s
+
+
+def _merge_stacked_fractions(
+    items: list[tuple[float, float, float, float, float, DocBlock]],
+    horiz_rules: list[tuple[float, float, float, float]],
+) -> list[tuple[float, float, float, float, float, DocBlock]]:
+    """Format tight stacked numeric/formula fractions separated by a vector rule inline with '/'."""
+    if not horiz_rules or len(items) < 2:
+        return items
+
+    consumed: set[int] = set()
+    replacements: dict[int, tuple[float, float, float, float, float, DocBlock]] = {}
+
+    for rx0, ry0, rx1, ry1 in horiz_rules:
+        rw = max(1.0, rx1 - rx0)
+        best_num: int | None = None
+        best_den: int | None = None
+        best_num_dist = 16.0
+        best_den_dist = 16.0
+
+        for idx, (y0, x0, y1, x1, _fs, blk) in enumerate(items):
+            if idx in consumed or blk.kind not in ("paragraph", "heading"):
+                continue
+            if not _is_math_fraction_term(blk.text):
+                continue
+            overlap = max(0.0, min(x1, rx1) - max(x0, rx0))
+            min_w = max(1.0, min(x1 - x0, rw))
+            if (overlap / min_w) < 0.40:
+                continue
+            if y1 <= ry1 + 2.0 and (ry0 - y1) >= -4.0 and (ry0 - y1) < best_num_dist:
+                best_num_dist = ry0 - y1
+                best_num = idx
+            elif y0 >= ry0 - 2.0 and (y0 - ry1) >= -4.0 and (y0 - ry1) < best_den_dist:
+                best_den_dist = y0 - ry1
+                best_den = idx
+
+        if best_num is not None and best_den is not None and best_num != best_den:
+            ny0, nx0, ny1, nx1, nfs, nblk = items[best_num]
+            dy0, dx0, dy1, dx1, dfs, dblk = items[best_den]
+            frac_txt = f"{_wrap_fraction_term(nblk.text)} / {_wrap_fraction_term(dblk.text)}"
+            new_blk = DocBlock(kind="paragraph", text=frac_txt, direction=detect_direction(frac_txt))
+            replacements[best_num] = (min(ny0, dy0), min(nx0, dx0), max(ny1, dy1), max(nx1, dx1), max(nfs, dfs), new_blk)
+            consumed.add(best_num)
+            consumed.add(best_den)
+
+    if not replacements:
+        return items
+    result: list[tuple[float, float, float, float, float, DocBlock]] = []
+    for idx, rec in enumerate(items):
+        if idx in replacements:
+            result.append(replacements[idx])
+        elif idx not in consumed:
+            result.append(rec)
+    return result
+
+
+def _merge_soft_wrapped_bullets(
+    items: list[tuple[float, float, float, float, float, DocBlock]]
+) -> list[tuple[float, float, float, float, float, DocBlock]]:
+    """Join a plain paragraph continuation block onto an immediately preceding unfinished bullet item."""
+    merged: list[tuple[float, float, float, float, float, DocBlock]] = []
+    for y0, x0, y1, x1, fsize, blk in items:
+        if (
+            merged
+            and blk.kind == "paragraph"
+            and merged[-1][5].kind == "list_item"
+            and not _LIST_ITEM_RE.match(blk.text.lstrip())
+            and not merged[-1][5].text.rstrip().endswith((".", "!", "?", ":", ";", "؟"))
+        ):
+            py0, px0, py1, px1, psz, pblk = merged[-1]
+            v_gap = y0 - py1
+            if -2.0 <= v_gap <= max(18.0, psz * 1.6) and abs(fsize - psz) <= 1.5:
+                cont = " ".join(ln.strip() for ln in blk.text.splitlines() if ln.strip())
+                joined = f"{pblk.text.rstrip()} {cont}".strip()
+                new_blk = DocBlock(
+                    kind="list_item",
+                    text=joined,
+                    direction=detect_direction(joined),
+                    list_marker=pblk.list_marker,
+                )
+                merged[-1] = (py0, min(px0, x0), max(py1, y1), max(px1, x1), psz, new_blk)
+                continue
+        merged.append((y0, x0, y1, x1, fsize, blk))
+    return merged
 
 
 def _merge_split_headings(
-    page_items: list[tuple[float, float, float, float, DocBlock]]
+    page_items: list[tuple[float, float, float, float, float, DocBlock]]
 ) -> list[DocBlock]:
-    """Merge consecutive vertically-adjacent headings of the same level with no body text between them."""
-    merged_records: list[tuple[float, float, float, float, DocBlock]] = []
-    for y0, x0, y1, fsize, blk in page_items:
-        if (
-            merged_records
-            and blk.kind == "heading"
-            and merged_records[-1][4].kind == "heading"
-            and merged_records[-1][4].level == blk.level
-        ):
-            prev_y0, prev_x0, prev_y1, prev_sz, prev_blk = merged_records[-1]
-            same_row = abs(y0 - prev_y0) <= max(6.0, prev_sz * 0.8)
-            v_gap = y0 - prev_y1
-            vertically_adjacent = same_row or (-prev_sz <= v_gap <= max(28.0, prev_sz * 1.8))
-            combined = _join_heading_fragments(prev_blk.text, blk.text)
-            if (
-                vertically_adjacent
-                and len(combined) <= 220
-                and not prev_blk.text.rstrip().endswith((".", "!", "?"))
-            ):
-                new_blk = DocBlock(
-                    kind="heading",
-                    text=combined,
-                    level=prev_blk.level,
-                    direction=detect_direction(combined),
-                )
-                merged_records[-1] = (min(prev_y0, y0), min(prev_x0, x0), max(prev_y1, y1), max(prev_sz, fsize), new_blk)
-                continue
-        merged_records.append((y0, x0, y1, fsize, blk))
+    """Merge column-aligned split headings & short numeric/paren continuations without crossing slide columns."""
+    merged_records: list[tuple[float, float, float, float, float, DocBlock]] = []
+    for y0, x0, y1, x1, fsize, blk in page_items:
+        stripped_txt = blk.text.strip()
+        is_short_num_cont = (
+            blk.kind == "paragraph"
+            and bool(stripped_txt)
+            and len(stripped_txt) <= 10
+            and bool(_HEADING_NUM_CONT_RE.match(stripped_txt))
+        )
 
-    return [rec[4] for rec in merged_records]
+        if merged_records and (blk.kind == "heading" or is_short_num_cont):
+            matched_idx: int | None = None
+            # Check up to 3 most recent records backwards so 2-column side-by-side slide headings merge per column
+            search_start = max(0, len(merged_records) - 3)
+            for idx in range(len(merged_records) - 1, search_start - 1, -1):
+                prev_y0, prev_x0, prev_y1, prev_x1, prev_sz, prev_blk = merged_records[idx]
+                if prev_blk.kind != "heading":
+                    # Don't skip over non-heading body blocks when looking for a vertical heading match
+                    if idx == len(merged_records) - 1:
+                        break
+                    continue
+                if prev_blk.text.rstrip().endswith((".", "!", "?")):
+                    continue
+
+                if blk.kind == "heading":
+                    if prev_blk.level != blk.level:
+                        continue
+                else:
+                    # Short numeric/paren/dash continuation fragment (e.g. '9', '12', ')', '–')
+                    if fsize < prev_sz * 0.85:
+                        continue
+
+                same_row = abs(y0 - prev_y0) <= max(6.0, prev_sz * 0.8)
+                h_gap = x0 - prev_x1
+                horiz_adjacent = same_row and (-6.0 <= h_gap <= max(40.0, prev_sz * 2.5))
+
+                v_gap = y0 - prev_y1
+                vert_close = (not same_row) and (-prev_sz <= v_gap <= max(28.0, prev_sz * 1.8))
+                h_overlap = min(x1, prev_x1) - max(x0, prev_x0)
+                col_aligned = (
+                    h_overlap > 0.0
+                    or abs(x0 - prev_x0) <= max(50.0, prev_sz * 3.0)
+                    or abs(((x0 + x1) / 2.0) - ((prev_x0 + prev_x1) / 2.0)) <= max(60.0, prev_sz * 3.5)
+                )
+                vert_adjacent = vert_close and col_aligned
+
+                if horiz_adjacent or vert_adjacent:
+                    combined = _join_heading_fragments(prev_blk.text, blk.text)
+                    if len(combined) <= 220:
+                        matched_idx = idx
+                        new_blk = DocBlock(
+                            kind="heading",
+                            text=combined,
+                            level=prev_blk.level,
+                            direction=detect_direction(combined),
+                        )
+                        merged_records[idx] = (
+                            min(prev_y0, y0),
+                            min(prev_x0, x0),
+                            max(prev_y1, y1),
+                            max(prev_x1, x1),
+                            max(prev_sz, fsize),
+                            new_blk,
+                        )
+                        break
+            if matched_idx is not None:
+                continue
+
+        merged_records.append((y0, x0, y1, x1, fsize, blk))
+
+    return [rec[5] for rec in merged_records]
 
 
 def _extract_pdf_blocks(
@@ -413,12 +831,13 @@ def _extract_pdf_blocks(
                     lang=opts.ocr_language,
                     dpi=opts.pdf_render_dpi,
                     cancel_event=cancel_event,
+                    filter_garbage=True,
                 )
                 if ocr_text.strip():
                     blocks.extend(_extract_txt_blocks(ocr_text))
                 continue
 
-            page_items: list[tuple[float, float, float, float, DocBlock]] = []
+            page_items: list[tuple[float, float, float, float, float, DocBlock]] = []
             table_bboxes: list[tuple[float, float, float, float]] = []
 
             try:
@@ -438,6 +857,7 @@ def _extract_pdf_blocks(
                             bbox[1],
                             bbox[0],
                             bbox[3],
+                            bbox[2],
                             body_size,
                             DocBlock(kind="table", rows=cleaned_rows, direction=detect_direction(joined)),
                         )
@@ -445,7 +865,8 @@ def _extract_pdf_blocks(
             except Exception:
                 pass
 
-            pdict = page.get_text("dict")
+            page_has_arabic = _is_arabic_span(page.get_text("text"))
+            pdict = page.get_text("rawdict" if page_has_arabic else "dict")
             for b in pdict.get("blocks", []):
                 if b.get("type") != 0:
                     continue
@@ -459,21 +880,30 @@ def _extract_pdf_blocks(
                     lbbox = tuple(float(v) for v in line.get("bbox", bbox))
                     if any(_bbox_overlap_ratio(lbbox, tb) > 0.5 for tb in table_bboxes):
                         continue
-                    line_spans = [
-                        (
-                            float(s["bbox"][0]),
-                            float(s["bbox"][2]),
-                            float(s.get("size", body_size)),
-                            s.get("text", ""),
+                    line_spans = []
+                    for s in line.get("spans", []):
+                        stxt = _reconstruct_arabic_span_from_rawdict(s) if page_has_arabic else s.get("text", "")
+                        if not stxt:
+                            continue
+                        sb = s["bbox"]
+                        orig = s.get("origin")
+                        sby = float(orig[1]) if orig and len(orig) >= 2 else (float(sb[1]) + float(sb[3])) / 2.0
+                        line_spans.append(
+                            (
+                                float(sb[0]),
+                                float(sb[2]),
+                                float(s.get("size", body_size)),
+                                sby,
+                                int(s.get("flags", 0)),
+                                stxt,
+                            )
                         )
-                        for s in line.get("spans", [])
-                        if s.get("text", "")
-                    ]
                     line_str = _join_visual_spans(line_spans).strip()
                     if line_str:
                         lines_text.append(line_str)
                     for s in line.get("spans", []):
-                        if s.get("text", "").strip():
+                        stxt_check = _reconstruct_arabic_span_from_rawdict(s) if page_has_arabic else s.get("text", "")
+                        if stxt_check.strip():
                             span_sizes.append(float(s.get("size", body_size)))
 
                 if not lines_text:
@@ -483,7 +913,12 @@ def _extract_pdf_blocks(
                 full_text = "\n".join(lines_text)
                 direction = detect_direction(full_text)
 
-                if len(lines_text) <= 5 and len(full_text) <= 180 and max_sz >= body_size * 1.18:
+                if (
+                    len(lines_text) <= 5
+                    and len(full_text) <= 180
+                    and max_sz >= body_size * 1.18
+                    and _is_valid_heading_candidate(lines_text, full_text)
+                ):
                     if max_sz >= body_size * 1.55:
                         lvl = 1
                     elif max_sz >= body_size * 1.30:
@@ -495,27 +930,48 @@ def _extract_pdf_blocks(
                         joined_heading = _join_heading_fragments(joined_heading, frag)
                     raw_heading = DocBlock(kind="heading", text=joined_heading, level=lvl, direction=direction)
                     for sub_idx, sub_blk in enumerate(_split_inline_bullets(raw_heading)):
-                        page_items.append((bbox[1] + sub_idx * 0.01, bbox[0], bbox[3], max_sz, sub_blk))
+                        page_items.append((bbox[1] + sub_idx * 0.01, bbox[0], bbox[3], bbox[2], max_sz, sub_blk))
                 else:
-                    if all(_LIST_ITEM_RE.match(ln) for ln in lines_text):
-                        for l_idx, ln in enumerate(lines_text):
+                    if _LIST_ITEM_RE.match(lines_text[0]):
+                        # Group each bullet/numbered line with soft-wrapped continuation lines, preserving numbered markers
+                        grouped_items: list[tuple[str, str]] = []
+                        for ln in lines_text:
                             m = _LIST_ITEM_RE.match(ln)
-                            item_text = m.group(2).strip() if m else ln
-                            page_items.append(
-                                (
-                                    bbox[1] + l_idx * 0.01,
-                                    bbox[0],
-                                    bbox[3],
-                                    max_sz,
-                                    DocBlock(kind="list_item", text=item_text, direction=detect_direction(item_text)),
+                            if m:
+                                marker = (m.group(1) or "").strip()
+                                grouped_items.append((marker, m.group(2).strip()))
+                            elif grouped_items:
+                                prev_marker, prev_txt = grouped_items[-1]
+                                grouped_items[-1] = (prev_marker, f"{prev_txt} {ln.strip()}".strip())
+                            else:
+                                grouped_items.append(("", ln.strip()))
+                        for l_idx, (marker, item_text) in enumerate(grouped_items):
+                            if item_text:
+                                page_items.append(
+                                    (
+                                        bbox[1] + l_idx * 0.01,
+                                        bbox[0],
+                                        bbox[3],
+                                        bbox[2],
+                                        max_sz,
+                                        DocBlock(
+                                            kind="list_item",
+                                            text=item_text,
+                                            direction=detect_direction(item_text),
+                                            list_marker=marker,
+                                        ),
+                                    )
                                 )
-                            )
                     else:
                         raw_para = DocBlock(kind="paragraph", text=full_text, direction=direction)
                         for sub_idx, sub_blk in enumerate(_split_inline_bullets(raw_para)):
-                            page_items.append((bbox[1] + sub_idx * 0.01, bbox[0], bbox[3], max_sz, sub_blk))
+                            page_items.append((bbox[1] + sub_idx * 0.01, bbox[0], bbox[3], bbox[2], max_sz, sub_blk))
 
             page_items.sort(key=lambda item: (item[0], item[1]))
+            page_items = _filter_vector_axis_noise(page_items, body_size=body_size)
+            horiz_rules = _extract_horizontal_rules(page, table_bboxes)
+            page_items = _merge_stacked_fractions(page_items, horiz_rules)
+            page_items = _merge_soft_wrapped_bullets(page_items)
             blocks.extend(_merge_split_headings(page_items))
 
     if total_pages > 10 or src.stat().st_size > 5 * 1024 * 1024:
@@ -766,8 +1222,11 @@ def _extract_md_blocks(text: str) -> list[DocBlock]:
 
         lm = _LIST_ITEM_RE.match(stripped)
         if lm:
+            marker = (lm.group(1) or "").strip()
             item_text = lm.group(2).strip()
-            blocks.append(DocBlock(kind="list_item", text=item_text, direction=detect_direction(item_text)))
+            blocks.append(
+                DocBlock(kind="list_item", text=item_text, direction=detect_direction(item_text), list_marker=marker)
+            )
             i += 1
             continue
 
@@ -832,10 +1291,17 @@ def _extract_html_blocks(html_text: str) -> list[DocBlock]:
                     joined = " ".join(c for r in rows for c in r)
                     blocks.append(DocBlock(kind="table", rows=rows, direction=detect_direction(joined)))
             elif name in ("ul", "ol"):
-                for li in child.find_all("li", recursive=False):
+                for li_idx, li in enumerate(child.find_all("li", recursive=False), start=1):
                     text = li.get_text(" ", strip=True)
                     if text:
-                        blocks.append(DocBlock(kind="list_item", text=text, direction=detect_direction(text)))
+                        blocks.append(
+                            DocBlock(
+                                kind="list_item",
+                                text=text,
+                                direction=detect_direction(text),
+                                list_marker=f"{li_idx}." if name == "ol" else "",
+                            )
+                        )
             elif name in ("p", "blockquote"):
                 text = child.get_text("\n", strip=True)
                 if text:
@@ -947,10 +1413,13 @@ def blocks_to_markdown(blocks: list[DocBlock]) -> str:
             # Inline images are embedded in HTML/PDF; skip raw binary in Markdown
             pass
         elif b.kind == "list_item":
-            list_lines = [f"- {b.md_text or b.text}"]
+            prefix = f"{b.list_marker} " if b.list_marker else "- "
+            list_lines = [f"{prefix}{b.md_text or b.text}"]
             while i + 1 < n and blocks[i + 1].kind == "list_item":
                 i += 1
-                list_lines.append(f"- {blocks[i].md_text or blocks[i].text}")
+                nxt_b = blocks[i]
+                nxt_prefix = f"{nxt_b.list_marker} " if nxt_b.list_marker else "- "
+                list_lines.append(f"{nxt_prefix}{nxt_b.md_text or nxt_b.text}")
             parts.append("\n".join(list_lines))
         else:
             parts.append(b.md_text or b.text)
@@ -968,7 +1437,8 @@ def blocks_to_text(blocks: list[DocBlock]) -> str:
         elif b.kind == "table":
             parts.append("\n".join("\t".join(row) for row in b.rows))
         elif b.kind == "list_item":
-            parts.append(f"- {b.text}")
+            prefix = f"{b.list_marker} " if b.list_marker else "- "
+            parts.append(f"{prefix}{b.text}")
         else:
             parts.append(b.text)
     return "\n\n".join(parts) + ("\n" if parts else "")
@@ -1001,13 +1471,15 @@ def blocks_to_html(blocks: list[DocBlock], title: str = "") -> str:
                 rows_html.append(f"<tr>{cells}</tr>")
             body_parts.append(f'<table dir="{d}"{rtl_style}>' + "".join(rows_html) + "</table>")
         elif b.kind == "list_item":
+            is_ordered = bool(b.list_marker)
+            tag = "ol" if is_ordered else "ul"
             li_style = ' style="font-family: Tahoma, Arial, sans-serif;"' if b.direction == "rtl" else ""
             li_items = [f'<li dir="{b.direction}"{li_style}>{html_lib.escape(b.text)}</li>']
-            while i + 1 < n and blocks[i + 1].kind == "list_item":
+            while i + 1 < n and blocks[i + 1].kind == "list_item" and bool(blocks[i + 1].list_marker) == is_ordered:
                 i += 1
                 nxt_style = ' style="font-family: Tahoma, Arial, sans-serif;"' if blocks[i].direction == "rtl" else ""
                 li_items.append(f'<li dir="{blocks[i].direction}"{nxt_style}>{html_lib.escape(blocks[i].text)}</li>')
-            body_parts.append("<ul>" + "".join(li_items) + "</ul>")
+            body_parts.append(f"<{tag}>" + "".join(li_items) + f"</{tag}>")
         else:
             escaped = html_lib.escape(b.text).replace("\n", "<br/>")
             body_parts.append(f'<p dir="{d}"{rtl_style}>{escaped}</p>')
@@ -1157,7 +1629,7 @@ def blocks_to_docx(blocks: list[DocBlock], dst_path: Path) -> None:
                 _apply_docx_rtl(p)
         elif b.kind == "list_item":
             safe_txt = _xml_safe(b.text)
-            p = document.add_paragraph(safe_txt, style="List Bullet")
+            p = document.add_paragraph(safe_txt, style="List Number" if b.list_marker else "List Bullet")
             if b.direction == "rtl":
                 _apply_docx_rtl(p)
         elif b.kind == "code":

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QPoint, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QProgressBar,
     QPushButton,
     QTableWidget,
@@ -171,6 +172,7 @@ class QueuePanelWidget(QWidget):
     queue_cleared = Signal()
     preview_requested = Signal(object)
     reveal_output_requested = Signal(object)
+    convert_rows_requested = Signal(list)
     add_files_clicked = Signal()
     add_folder_clicked = Signal()
     external_paths_dropped = Signal(list)
@@ -245,6 +247,8 @@ class QueuePanelWidget(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setFrameShape(QFrame.Shape.NoFrame)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_context_menu)
 
         self.table.row_moved.connect(self._handle_row_moved)
         self.table.external_paths_dropped.connect(self.external_paths_dropped.emit)
@@ -296,14 +300,66 @@ class QueuePanelWidget(QWidget):
             if item.source_path == resolved:
                 item.page_range = page_range.strip()
                 item.page_rotations = dict(rotations)
-                if idx < len(self._row_refs) and self._row_refs[idx].pages_edit is not None:
+                was_done = item.status == ItemStatus.DONE
+                if was_done:
+                    self.reset_statuses(rows=[idx])
+                elif idx < len(self._row_refs) and self._row_refs[idx].pages_edit is not None:
                     pe = self._row_refs[idx].pages_edit
                     pe.blockSignals(True)
                     pe.setText(item.page_range)
                     pe.blockSignals(False)
                     self._validate_pages_edit(idx, item.page_range)
                 self.pdf_page_range_changed.emit(self.first_inline_page_range())
+                if was_done:
+                    self.queue_changed.emit()
                 return
+
+    def done_count(self) -> int:
+        """Return number of queue items currently marked Done."""
+        return sum(1 for item in self._items if item.status == ItemStatus.DONE)
+
+    def runnable_row_indices(self) -> list[int]:
+        """Return row indices for all non-Done items (Pending, Failed, Cancelled)."""
+        return [idx for idx, item in enumerate(self._items) if item.status != ItemStatus.DONE]
+
+    def clear_completed(self) -> int:
+        """Remove only Done rows while preserving Pending/Failed/Cancelled items intact."""
+        if self._busy:
+            return 0
+        before = len(self._items)
+        self._items = [item for item in self._items if item.status != ItemStatus.DONE]
+        removed = before - len(self._items)
+        if removed > 0:
+            self._rebuild_table()
+            self.queue_changed.emit()
+            if not self._items:
+                self.queue_cleared.emit()
+        return removed
+
+    def build_context_menu(self, row: int) -> QMenu:
+        """Build the minimalist right-click context menu for a queue row."""
+        menu = QMenu(self)
+        if 0 <= row < len(self._items):
+            is_done = self._items[row].status == ItemStatus.DONE
+            label = "Re-convert This File" if is_done else "Convert This File"
+            act_convert = menu.addAction(label)
+            act_convert.setEnabled(not self._busy)
+            act_convert.triggered.connect(lambda _checked=False, r=row: self.convert_rows_requested.emit([r]))
+            menu.addSeparator()
+
+        act_clear_done = menu.addAction("Clear Completed")
+        act_clear_done.setEnabled(not self._busy and self.done_count() > 0)
+        act_clear_done.triggered.connect(self.clear_completed)
+        return menu
+
+    def _show_context_menu(self, pos: QPoint) -> None:
+        if not self._items:
+            return
+        row = self.table.rowAt(pos.y())
+        if 0 <= row < len(self._items):
+            self.table.selectRow(row)
+        menu = self.build_context_menu(row)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def failed_paths(self) -> list[Path]:
         """Return source paths of items that failed in the last batch (UX-01)."""
@@ -420,14 +476,39 @@ class QueuePanelWidget(QWidget):
         if not self._busy and 0 <= row < len(self._items) - 1:
             self._handle_row_moved(row, row + 1)
 
-    def reset_statuses(self) -> None:
-        for item in self._items:
+    def reset_statuses(self, rows: list[int] | None = None) -> None:
+        target_indices = range(len(self._items)) if rows is None else [r for r in rows if 0 <= r < len(self._items)]
+        selected = self.table.currentRow()
+        for idx in target_indices:
+            item = self._items[idx]
             item.status = ItemStatus.PENDING
             item.progress = 0
             item.output_path = None
             item.output_size_bytes = 0
             item.error_message = ""
-        self._rebuild_table()
+        self._rebuild_table(selected_row=selected if selected >= 0 else None)
+
+    def reset_done_items(self) -> bool:
+        """Reset only Done items back to Pending (e.g. when target format/options/output change)."""
+        done_rows = [idx for idx, item in enumerate(self._items) if item.status == ItemStatus.DONE]
+        if not done_rows:
+            return False
+        self.reset_statuses(rows=done_rows)
+        return True
+
+    def mark_rows_cancelled(self, rows: list[int]) -> None:
+        """Mark any still-running or unstarted rows in a cancelled job as Cancelled so they remain runnable."""
+        for row in rows:
+            if not (0 <= row < len(self._items)):
+                continue
+            item = self._items[row]
+            if item.status in (ItemStatus.RUNNING, ItemStatus.PENDING):
+                item.status = ItemStatus.CANCELLED
+                item.progress = 0
+                if row < len(self._row_refs):
+                    ref = self._row_refs[row]
+                    ref.progress_bar.setValue(0)
+                    ref.status_lbl.setText(ItemStatus.CANCELLED.value)
 
     def update_item_progress(self, row: int, percent: int, stage: str) -> None:
         if not (0 <= row < len(self._items)):
@@ -522,8 +603,21 @@ class QueuePanelWidget(QWidget):
 
     def _on_inline_pages_changed(self, row: int, text: str) -> None:
         if 0 <= row < len(self._items):
-            self._items[row].page_range = text.strip()
+            item = self._items[row]
+            item.page_range = text.strip()
             self._validate_pages_edit(row, text)
+            if item.status == ItemStatus.DONE:
+                item.status = ItemStatus.PENDING
+                item.progress = 0
+                item.output_path = None
+                item.output_size_bytes = 0
+                if row < len(self._row_refs):
+                    ref = self._row_refs[row]
+                    ref.progress_bar.setValue(0)
+                    ref.status_lbl.setText(ItemStatus.PENDING.value)
+                    ref.size_delta_lbl.setVisible(False)
+                    ref.reveal_btn.setVisible(False)
+                self.queue_changed.emit()
             self.pdf_page_range_changed.emit(self.first_inline_page_range())
 
     def _rebuild_table(self, selected_row: int | None = None) -> None:

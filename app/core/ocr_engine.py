@@ -179,17 +179,20 @@ def is_garbage_ocr_line(
     mean_conf: float | None = None,
     min_confidence: float = OCR_MIN_CONFIDENCE,
 ) -> bool:
-    """Return True if an OCR line is low-confidence or chart/diagram noise (e.g. 'bra! Cortas', '31.91!')."""
+    """Return True if an OCR line is low-confidence or chart/diagram noise (e.g. 'bra! Cortas', '7a?', 's1ias) | 5 i |')."""
     stripped = line.strip()
     if not stripped:
         return True
-    if mean_conf is not None and mean_conf < min_confidence:
-        return True
 
-    # Never falsely discard genuine multi-character Arabic text
+    # Never falsely discard genuine multi-character Arabic text unless confidence is extremely poor
     arabic_chars = sum(1 for c in stripped if 0x0600 <= ord(c) <= 0x06FF)
     if arabic_chars >= 3:
+        if mean_conf is not None and mean_conf < min(35.0, min_confidence):
+            return True
         return False
+
+    if mean_conf is not None and mean_conf < min_confidence:
+        return True
 
     non_space = [c for c in stripped if not c.isspace()]
     if not non_space:
@@ -203,17 +206,23 @@ def is_garbage_ocr_line(
     tokens = stripped.split()
     if len(tokens) == 1:
         tok = tokens[0]
-        # Single noisy numeric/chart tick with trailing bang/quote/symbol (e.g. '31.91!')
+        # Single noisy numeric/chart tick with trailing bang/quote/symbol (e.g. '31.91!', '7a?')
         if any(c in "!|\"`~^" for c in tok) and len(tok) <= 12:
+            return True
+        if len(tok) <= 4 and any(c.isdigit() for c in tok) and any(c.isalpha() for c in tok) and any(not c.isalnum() for c in tok):
             return True
         if len(tok) <= 2 and not tok.isdigit():
             return True
 
     if len(tokens) >= 2:
-        # Reject fragmented short-token chart gibberish (e.g. 'ature 9 hy ill" 3', 'bra! Cortas')
+        # Reject fragmented short-token chart gibberish (e.g. 'ature 9 hy ill" 3', 'bra! Cortas', 's1ias) | 5 i |')
         bang_or_quote = sum(1 for c in stripped if c in "!|\"`~^”’")
         if bang_or_quote >= 1 and len(tokens) <= 6 and sum(len(t) for t in tokens) / len(tokens) <= 6.0:
             return True
+        if "|" in stripped and len(tokens) >= 3:
+            short_or_pipe = sum(1 for t in tokens if t == "|" or len("".join(ch for ch in t if ch.isalnum())) <= 2)
+            if (short_or_pipe / len(tokens)) >= 0.45:
+                return True
         short_frags = sum(1 for t in tokens if len("".join(ch for ch in t if ch.isalnum())) <= 2)
         if len(tokens) >= 3 and (short_frags / len(tokens)) >= 0.60:
             return True
@@ -401,7 +410,7 @@ def ocr_image(
                 image_obj,
                 lang,
                 tessdata_dir,
-                ["--oem", "3", "--psm", str(psm), "tsv"],
+                ["--oem", "3", "--psm", str(psm), "-c", "tessedit_create_tsv=1", "-c", "tessedit_create_txt=0"],
                 ".tsv",
                 cancel_event,
             )
@@ -506,7 +515,7 @@ def ocr_image_to_pdf_bytes(
         img,
         lang,
         tessdata_dir,
-        ["--oem", "3", "--psm", "3", "tsv"],
+        ["--oem", "3", "--psm", "3", "-c", "tessedit_create_tsv=1", "-c", "tessedit_create_txt=0"],
         ".tsv",
         cancel_event,
     )

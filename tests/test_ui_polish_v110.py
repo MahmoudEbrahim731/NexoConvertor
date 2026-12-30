@@ -76,9 +76,26 @@ def test_quick_presets_popup_width_and_segmented_button_padding(qapp_session, tm
     widest = max(fm.horizontalAdvance(p.name) for p in BUILTIN_PRESETS)
     assert combo.view().minimumWidth() >= widest + 40
 
-    # Segmented control buttons have ample horizontal margin beyond text width
-    for btn in (win.action_bar._separate_btn, win.action_bar._merge_btn):
-        assert btn.minimumWidth() >= btn.fontMetrics().horizontalAdvance(btn.text()) + 44
+    # Segmented control buttons & container have ample bold-font horizontal margin in Light & Dark modes
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    win.show()
+    for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
+        win.apply_theme(mode, persist=False)
+        win.action_bar.set_mode(ExecutionMode.MERGE)
+        QApplication.processEvents()
+        for btn in (win.action_bar._separate_btn, win.action_bar._merge_btn):
+            bf = QFont(btn.font())
+            bf.setWeight(QFont.Weight.Bold)
+            bold_w = max(
+                QFontMetrics(bf).horizontalAdvance(btn.text()),
+                QFontMetrics(bf).boundingRect(btn.text()).width(),
+            )
+            assert btn.minimumWidth() >= bold_w + 56
+            assert btn.width() >= bold_w + 56
+        assert win.action_bar._seg_frame.minimumWidth() >= (
+            win.action_bar._separate_btn.minimumWidth() + win.action_bar._merge_btn.minimumWidth() + 10
+        )
 
     # Format combo uses ClickFocus so it doesn't grab harsh startup focus outline
     assert win.action_bar._format_combo.focusPolicy() == Qt.FocusPolicy.ClickFocus

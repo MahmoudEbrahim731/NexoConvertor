@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QApplication,
@@ -149,18 +149,13 @@ class ActionBarWidget(QFrame):
         row1 = QHBoxLayout()
         row1.setSpacing(10)
 
-        seg_frame = QFrame()
-        seg_frame.setObjectName("segmentedControl")
-        seg_frame.setFixedHeight(38)
-        seg_frame.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        seg_layout = QHBoxLayout(seg_frame)
+        self._seg_frame = QFrame()
+        self._seg_frame.setObjectName("segmentedControl")
+        self._seg_frame.setFixedHeight(38)
+        self._seg_frame.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        seg_layout = QHBoxLayout(self._seg_frame)
         seg_layout.setContentsMargins(3, 3, 3, 3)
         seg_layout.setSpacing(2)
-
-        bold_font = QFont("Segoe UI Variable Text", 10)
-        bold_font.setPixelSize(13)
-        bold_font.setWeight(QFont.Weight.DemiBold)
-        bold_fm = QFontMetrics(bold_font)
 
         self._separate_btn = QPushButton("Convert Separately")
         self._separate_btn.setObjectName("modeSegment")
@@ -169,11 +164,6 @@ class ActionBarWidget(QFrame):
         self._separate_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._separate_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self._separate_btn.setFixedHeight(30)
-        sep_w = max(
-            self._separate_btn.fontMetrics().horizontalAdvance(self._separate_btn.text()),
-            bold_fm.horizontalAdvance(self._separate_btn.text()),
-        )
-        self._separate_btn.setMinimumWidth(sep_w + 52)
 
         self._merge_btn = QPushButton("Merge into Single File")
         self._merge_btn.setObjectName("modeSegment")
@@ -181,11 +171,6 @@ class ActionBarWidget(QFrame):
         self._merge_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._merge_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self._merge_btn.setFixedHeight(30)
-        merge_w = max(
-            self._merge_btn.fontMetrics().horizontalAdvance(self._merge_btn.text()),
-            bold_fm.horizontalAdvance(self._merge_btn.text()),
-        )
-        self._merge_btn.setMinimumWidth(merge_w + 52)
 
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
@@ -196,16 +181,17 @@ class ActionBarWidget(QFrame):
 
         seg_layout.addWidget(self._separate_btn)
         seg_layout.addWidget(self._merge_btn)
-        row1.addWidget(seg_frame)
+        self.sync_segment_widths()
+        row1.addWidget(self._seg_frame)
 
-        row1.addSpacing(6)
+        row1.addSpacing(4)
         fmt_lbl = QLabel("Format:")
         fmt_lbl.setObjectName("mutedLabel")
         row1.addWidget(fmt_lbl)
 
         self._format_combo = QComboBox()
         self._format_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self._format_combo.setMinimumWidth(136)
+        self._format_combo.setMinimumWidth(118)
         self._format_combo.setFixedHeight(36)
         self._format_combo.activated.connect(lambda _idx: self.format_changed.emit())
         row1.addWidget(self._format_combo)
@@ -218,8 +204,8 @@ class ActionBarWidget(QFrame):
 
         self._merged_name_edit = QLineEdit()
         self._merged_name_edit.setFixedHeight(36)
-        self._merged_name_edit.setMinimumWidth(148)
-        self._merged_name_edit.setMaximumWidth(210)
+        self._merged_name_edit.setMinimumWidth(118)
+        self._merged_name_edit.setMaximumWidth(200)
         self._merged_name_edit.setPlaceholderText("merged_output")
         self._merged_name_edit.setToolTip("Custom filename for merged output (extension added automatically)")
         self._merged_name_edit.setVisible(False)
@@ -228,7 +214,7 @@ class ActionBarWidget(QFrame):
         row1.addStretch(1)
 
         self._preset_combo = _PresetComboBox()
-        self._preset_combo.setMinimumWidth(182)
+        self._preset_combo.setMinimumWidth(154)
         self._preset_combo.setFixedHeight(36)
         self._preset_combo.activated.connect(self._on_preset_activated)
         row1.addWidget(self._preset_combo)
@@ -293,6 +279,49 @@ class ActionBarWidget(QFrame):
             cb.setText(self._missing_engine_cmd)
         self._copy_install_btn.setText("Copied!")
         QTimer.singleShot(1800, lambda: self._copy_install_btn.setText("Copy Install Command"))
+
+    def sync_segment_widths(self) -> None:
+        """Compute DPI-safe bold QFontMetrics widths for both segmented buttons and container."""
+        def _measure_btn(btn: QPushButton) -> int:
+            txt = btn.text()
+            candidates: list[int] = [
+                btn.fontMetrics().horizontalAdvance(txt),
+                btn.fontMetrics().boundingRect(txt).width(),
+            ]
+            # Measure against the active widget font + Segoe UI fallbacks in Bold (700) for worst-case width
+            for family in (btn.font().family(), "Segoe UI Variable Text", "Segoe UI"):
+                if not family:
+                    continue
+                f = QFont(btn.font())
+                f.setFamily(family)
+                if f.pixelSize() > 0:
+                    f.setPixelSize(max(13, f.pixelSize()))
+                else:
+                    f.setPointSizeF(max(10.0, f.pointSizeF() if f.pointSizeF() > 0 else 10.0))
+                f.setWeight(QFont.Weight.Bold)
+                fm = QFontMetrics(f)
+                candidates.append(fm.horizontalAdvance(txt))
+                candidates.append(fm.boundingRect(txt).width())
+            # 18px left + 18px right QSS padding (36px) + 2px border + 22px DPI/subpixel safety margin
+            return max(candidates) + 60
+
+        sep_w = _measure_btn(self._separate_btn)
+        merge_w = _measure_btn(self._merge_btn)
+        self._separate_btn.setMinimumWidth(sep_w)
+        self._merge_btn.setMinimumWidth(merge_w)
+        # Container minimum width: both buttons + 6px layout margins + 2px spacing + 2px border + 4px slack
+        self._seg_frame.setMinimumWidth(sep_w + merge_w + 14)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.StyleChange,
+            QEvent.Type.FontChange,
+            QEvent.Type.Polish,
+            QEvent.Type.DevicePixelRatioChange,
+        ):
+            if hasattr(self, "_seg_frame"):
+                self.sync_segment_widths()
 
     def show_missing_engine(self, message: str, install_cmd: str) -> None:
         self._missing_engine_cmd = install_cmd
@@ -361,6 +390,15 @@ class ActionBarWidget(QFrame):
         self._convert_btn.setText("Merge & Convert" if is_merge else "Convert")
         self._merged_name_lbl.setVisible(is_merge)
         self._merged_name_edit.setVisible(is_merge)
+
+    def update_convert_button_label(self, total_count: int, pending_count: int) -> None:
+        """Show 'Convert (N)' when in Separate mode with a mix of Done and runnable items."""
+        if self.mode == ExecutionMode.MERGE:
+            self._convert_btn.setText("Merge & Convert")
+        elif 0 < pending_count < total_count:
+            self._convert_btn.setText(f"Convert ({pending_count})")
+        else:
+            self._convert_btn.setText("Convert")
 
     def set_options_indicator(self, has_custom: bool) -> None:
         self._options_btn.setText("Options •" if has_custom else "Options")

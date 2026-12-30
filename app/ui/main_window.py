@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThread, QThreadPool, Signal
@@ -139,12 +140,15 @@ class MainWindow(QMainWindow):
 
         self._worker_thread: QThread | None = None
         self._worker: ConversionWorker | None = None
+        self._active_row_map: list[int] = []
         self._watch_threads: list[tuple[QThread, ConversionWorker]] = []
         self._last_output_path: Path | None = None
         self._force_quit = False
         self._applying_preset = False
         self._tray: QSystemTrayIcon | None = None
         self._tray_watch_action: QAction | None = None
+        self._last_applied_dwm_dark: bool | None = None
+        self._last_tray_summon_ts: float = 0.0
         self._hotkey_filter: GlobalHotkeyFilter | None = None
         self._update_bridge = _UpdateCheckBridge(self)
         self._update_bridge.finished.connect(self._on_update_check_finished)
@@ -337,6 +341,7 @@ class MainWindow(QMainWindow):
         self.queue_panel.queue_cleared.connect(self.action_bar.hide_banner)
         self.queue_panel.preview_requested.connect(self._open_preview)
         self.queue_panel.reveal_output_requested.connect(reveal_in_explorer)
+        self.queue_panel.convert_rows_requested.connect(self._on_convert_rows_requested)
         self.queue_panel.pdf_page_range_changed.connect(self.options_popover.set_page_range)
 
         self.history_drawer.open_file_requested.connect(lambda p: open_path_in_os(Path(p)))
@@ -425,19 +430,33 @@ class MainWindow(QMainWindow):
     def _refresh_presets(self) -> None:
         self.action_bar.set_presets(self._preset_store.all_presets())
 
+    def _sync_convert_button_label(self) -> None:
+        self.action_bar.update_convert_button_label(
+            len(self.queue_panel.items),
+            len(self.queue_panel.runnable_row_indices()),
+        )
+
+    def _reset_done_on_setting_change(self) -> None:
+        if self._worker_thread is None:
+            self.queue_panel.reset_done_items()
+            self._sync_convert_button_label()
+
     def _on_options_changed(self) -> None:
         self.action_bar.set_options_indicator(self.options_popover.has_custom_options())
         if not self._applying_preset:
             self.action_bar.clear_preset_selection_silently()
+            self._reset_done_on_setting_change()
 
     def _on_user_mode_changed(self, _mode: ExecutionMode) -> None:
         if not self._applying_preset:
             self.action_bar.clear_preset_selection_silently()
         self._refresh_target_formats()
+        self._sync_convert_button_label()
 
     def _on_user_format_changed(self) -> None:
         if not self._applying_preset:
             self.action_bar.clear_preset_selection_silently()
+        self._reset_done_on_setting_change()
         self._check_proactive_missing_engines(self.queue_panel.formats(), self.action_bar.selected_target())
 
     def _on_preset_cleared(self) -> None:
@@ -450,6 +469,7 @@ class MainWindow(QMainWindow):
                 self._settings.output_naming_pattern = "{name}"
                 self._settings_store.save(self._settings)
             self._refresh_target_formats()
+            self._reset_done_on_setting_change()
         finally:
             self._applying_preset = False
 
@@ -495,6 +515,7 @@ class MainWindow(QMainWindow):
             target_fmt = FileFormat.from_path(f"file.{preset.target_format}")
             if target_fmt is not None:
                 self.action_bar.select_target(target_fmt)
+            self._reset_done_on_setting_change()
         finally:
             self._applying_preset = False
 
@@ -566,8 +587,12 @@ class MainWindow(QMainWindow):
             self.setPalette(pal)
             self.setStyleSheet(qss)
         self.drop_zone.set_theme_mode(mode)
+        self.action_bar.sync_segment_widths()
         self._theme_btn.setText("Light" if mode == ThemeMode.DARK else "Dark")
-        apply_windows_titlebar_theme(int(self.winId()), mode == ThemeMode.DARK)
+        is_dark = mode == ThemeMode.DARK
+        if self._last_applied_dwm_dark != is_dark:
+            apply_windows_titlebar_theme(int(self.winId()), is_dark)
+            self._last_applied_dwm_dark = is_dark
         if persist:
             self._settings.theme = mode.value
             self._settings_store.save(self._settings)
@@ -648,6 +673,7 @@ class MainWindow(QMainWindow):
             if self._settings.remember_output_dir:
                 self._settings.last_output_dir = str(chosen)
                 self._settings_store.save(self._settings)
+            self._reset_done_on_setting_change()
 
     def _apply_configured_output_dir(self) -> None:
         """Apply Default Output Folder (if set & exists) or Remember Last Output Folder, else None."""
@@ -669,6 +695,7 @@ class MainWindow(QMainWindow):
         self._settings.default_output_folder = cleaned
         self._settings_store.save(self._settings)
         self._apply_configured_output_dir()
+        self._reset_done_on_setting_change()
 
     def _on_remember_output_changed(self, enabled: bool) -> None:
         self._settings.remember_output_dir = enabled
@@ -694,6 +721,7 @@ class MainWindow(QMainWindow):
         self._center_stack.setCurrentIndex(1 if has_files else 0)
         self.options_popover.update_context(formats, self.action_bar.mode)
         self._refresh_target_formats()
+        self._sync_convert_button_label()
 
     def _refresh_target_formats(self) -> None:
         formats = self.queue_panel.formats()
@@ -778,22 +806,46 @@ class MainWindow(QMainWindow):
                 prompt_msg = f"Incorrect password for '{p.name}'. Please try again:"
         return passwords
 
-    def start_conversion(self) -> None:
+    def _on_convert_rows_requested(self, rows: list[int]) -> None:
+        self.start_conversion(only_rows=rows)
+
+    def start_conversion(self, only_rows: list[int] | None = None) -> None:
         if self._worker_thread is not None:
             return
-        paths = self.queue_panel.paths()
+        all_items = self.queue_panel.items
         target = self.action_bar.selected_target()
-        if not paths or target is None:
+        if not all_items or target is None:
             return
 
-        mode = self.action_bar.mode
-        if requires_ffmpeg(self.queue_panel.formats(), target, mode):
+        if only_rows is not None:
+            target_rows = [r for r in dict.fromkeys(only_rows) if 0 <= r < len(all_items)]
+            if not target_rows:
+                return
+            effective_mode = ExecutionMode.SEPARATE
+            row_formats = [all_items[r].file_format for r in target_rows]
+            valid_single = get_valid_single_targets(row_formats, include_same_format=True)
+            if not valid_single:
+                return
+            if target not in valid_single:
+                target = valid_single[0]
+        elif self.action_bar.mode == ExecutionMode.MERGE:
+            effective_mode = ExecutionMode.MERGE
+            target_rows = list(range(len(all_items)))
+        else:
+            effective_mode = ExecutionMode.SEPARATE
+            runnable = self.queue_panel.runnable_row_indices()
+            target_rows = runnable if runnable else list(range(len(all_items)))
+
+        selected_paths = [all_items[r].source_path for r in target_rows]
+        selected_formats = [all_items[r].file_format for r in target_rows]
+
+        if requires_ffmpeg(selected_formats, target, effective_mode):
             available, guidance = get_ffmpeg_status()
             if not available:
                 QMessageBox.warning(self, "FFmpeg Required for Media Conversion", guidance)
                 return
 
-        passwords = self._prompt_encrypted_pdf_passwords(paths)
+        passwords = self._prompt_encrypted_pdf_passwords(selected_paths)
         if passwords is None:
             return
 
@@ -805,20 +857,21 @@ class MainWindow(QMainWindow):
             opts.page_range = self.queue_panel.first_inline_page_range()
         opts.pdf_passwords = passwords
 
-        out_dir = self.action_bar.output_dir or paths[0].parent
-        custom_merged = self.action_bar.merged_filename() if mode == ExecutionMode.MERGE else ""
-        merged_stem = custom_merged or (f"{paths[0].stem}_merged" if len(paths) > 1 else paths[0].stem)
+        out_dir = self.action_bar.output_dir or selected_paths[0].parent
+        custom_merged = self.action_bar.merged_filename() if effective_mode == ExecutionMode.MERGE else ""
+        merged_stem = custom_merged or (f"{selected_paths[0].stem}_merged" if len(selected_paths) > 1 else selected_paths[0].stem)
         job = ConversionJob(
-            items=paths,
+            items=selected_paths,
             target_format=target,
             output_dir=out_dir,
-            mode=mode,
+            mode=effective_mode,
             merged_filename=merged_stem,
             options=opts,
         )
 
+        self._active_row_map = list(target_rows)
         self.action_bar.hide_banner()
-        self.queue_panel.reset_statuses()
+        self.queue_panel.reset_statuses(rows=target_rows)
         self.queue_panel.set_busy(True)
         self.action_bar.set_running(True)
 
@@ -827,7 +880,7 @@ class MainWindow(QMainWindow):
         worker.moveToThread(thread)
 
         thread.started.connect(worker.run)
-        worker.item_progress.connect(self.queue_panel.update_item_progress)
+        worker.item_progress.connect(self._on_worker_item_progress)
         worker.item_finished.connect(self._on_item_finished)
         worker.batch_finished.connect(self._on_batch_finished)
         worker.batch_finished.connect(thread.quit)
@@ -843,15 +896,21 @@ class MainWindow(QMainWindow):
         if self._worker is not None:
             self._worker.cancel()
 
-    def _on_item_finished(self, row: int, result: ConversionResult) -> None:
+    def _on_worker_item_progress(self, worker_idx: int, percent: int, stage: str) -> None:
+        queue_row = self._active_row_map[worker_idx] if 0 <= worker_idx < len(self._active_row_map) else worker_idx
+        self.queue_panel.update_item_progress(queue_row, percent, stage)
+
+    def _on_item_finished(self, worker_idx: int, result: ConversionResult) -> None:
+        queue_row = self._active_row_map[worker_idx] if 0 <= worker_idx < len(self._active_row_map) else worker_idx
         self.queue_panel.mark_item_finished(
-            row,
+            queue_row,
             result.success,
             result.error_message,
             output_path=result.output_path,
             input_bytes=result.input_bytes,
             output_bytes=result.output_bytes,
         )
+        self._sync_convert_button_label()
 
     def _retry_failed_items(self) -> None:
         """UX-01: Keep only failed queue items and re-run conversion immediately."""
@@ -866,8 +925,12 @@ class MainWindow(QMainWindow):
         self.action_bar.set_running(False)
 
         if summary.cancelled:
+            self.queue_panel.mark_rows_cancelled(self._active_row_map)
+            self._sync_convert_button_label()
             self.action_bar.show_banner("Operation cancelled.", state="warning", show_open_buttons=False)
             return
+
+        self._sync_convert_button_label()
 
         if summary.outputs:
             self._last_output_path = summary.outputs[0]
@@ -904,6 +967,7 @@ class MainWindow(QMainWindow):
     def _cleanup_worker_refs(self) -> None:
         self._worker = None
         self._worker_thread = None
+        self._active_row_map = []
 
     def _open_last_output_file(self) -> None:
         if self._last_output_path is not None:
@@ -1048,13 +1112,22 @@ class MainWindow(QMainWindow):
         quit_act.triggered.connect(self.quit_application)
 
         tray.setContextMenu(menu)
-        tray.activated.connect(
-            lambda reason: self.summon_window()
-            if reason == QSystemTrayIcon.ActivationReason.DoubleClick
-            else None
-        )
+        tray.activated.connect(self._on_tray_activated)
         tray.show()
         self._tray = tray
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        """Restore window immediately on single left-click or double-click with rapid-trigger guard."""
+        if reason not in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            return
+        now = time.monotonic()
+        if (now - self._last_tray_summon_ts) < 0.25:
+            return
+        self._last_tray_summon_ts = now
+        self.summon_window()
 
     def _toggle_watch_from_tray(self) -> None:
         if self.watch_service.is_active:
@@ -1080,7 +1153,13 @@ class MainWindow(QMainWindow):
             self._hotkey_filter = None
 
     def summon_window(self) -> None:
-        self.showNormal()
+        """Instant window restore from tray/hotkey with zero blocking disk, registry, or QSS work."""
+        state = self.windowState()
+        if state & Qt.WindowState.WindowMinimized:
+            self.setWindowState((state & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+            self.showNormal()
+        elif not self.isVisible():
+            self.show()
         self.raise_()
         self.activateWindow()
 

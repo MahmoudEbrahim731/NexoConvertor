@@ -262,7 +262,7 @@ QPushButton#modeSegment {{
     color: {t.text_secondary};
     border: 1px solid transparent;
     border-radius: 7px;
-    padding: 4px 16px;
+    padding: 4px 18px;
     font-weight: 500;
     outline: none;
 }}
@@ -276,7 +276,7 @@ QPushButton#modeSegment:checked {{
     background-color: {t.bg_segment_active};
     color: {t.text_primary};
     border: 1px solid {t.border_hairline};
-    padding: 4px 16px;
+    padding: 4px 18px;
     font-weight: 600;
 }}
 

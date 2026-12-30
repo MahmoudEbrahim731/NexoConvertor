@@ -26,8 +26,33 @@ def read_text_lossless(path: Path) -> str:
 
 _PERSIAN_URDU_ONLY = frozenset("پچژگٹڈڑںے")
 _PDF_ARABIC_CMAP_TRANS = str.maketrans({"\u06cc": "\u064a", "\u06be": "\u0647", "\u06a9": "\u0643"})
+_PDF_MATH_GLYPH_TRANS = str.maketrans({"\u0DCD": "∑", "\uF0E5": "∑"})
+_LAM_ALEF_LIGATURES: dict[str, str] = {
+    "\uFEF5": "لآ",
+    "\uFEF6": "لآ",
+    "\uFEF7": "لأ",
+    "\uFEF8": "لأ",
+    "\uFEF9": "لإ",
+    "\uFEFA": "لإ",
+    "\uFEFB": "لا",
+    "\uFEFC": "لا",
+}
+_LAM_ALEF_FINAL_FORMS = frozenset("\uFEF6\uFEF8\uFEFA\uFEFC")
 _DEF_ARTICLE_INVERSION_RE = re.compile(r"(^|[\s(\[«\"'\-])([وفبك]?)ا([أإآا])ل")
 _HAMZA_BEFORE_AL_RE = re.compile(r"(^|[\s(\[«\"'\-])([وفبك]?)([أإآ])ال")
+_STANDALONE_INVERTED_LA_RE = re.compile(r"(^|[\s(\[«\"'\-])ال(?=\s|$|[،؛.!؟)\]}»])")
+_UNAMBIGUOUS_LAM_ALEF_INVERSIONS: tuple[tuple[str, str], ...] = (
+    ("ابتالع", "ابتلاع"),
+    ("إغالق", "إغلاق"),
+    ("خالل", "خلال"),
+    ("الجنود الثالثة", "الجنود الثلاثة"),
+)
+_BASE_LAM_ALEF_TO_PF: tuple[tuple[str, str], ...] = (
+    ("لآ", "\uFEF5"),
+    ("لأ", "\uFEF7"),
+    ("لإ", "\uFEF9"),
+    ("لا", "\uFEFB"),
+)
 
 # Arabic Presentation Form-B positional sets (for pre-NFKC visual-LTR reversal detection)
 _ARABIC_FINAL_FORMS = frozenset(
@@ -71,6 +96,9 @@ def restore_presentation_forms(text: str) -> str:
 
     out: list[str] = []
     for ch in text:
+        if ch in _LAM_ALEF_LIGATURES:
+            out.append(_LAM_ALEF_LIGATURES[ch])
+            continue
         cp = ord(ch)
         if (
             0xFB00 <= cp <= 0xFB06
@@ -80,13 +108,17 @@ def restore_presentation_forms(text: str) -> str:
             out.append(unicodedata.normalize("NFKC", ch))
         else:
             out.append(ch)
-    restored = "".join(out)
+    restored = "".join(out).translate(_PDF_MATH_GLYPH_TRANS)
 
     has_arabic = any(0x0621 <= ord(c) <= 0x064A for c in restored)
     if has_arabic and not any(c in _PERSIAN_URDU_ONLY for c in restored):
         restored = restored.translate(_PDF_ARABIC_CMAP_TRANS)
         restored = _DEF_ARTICLE_INVERSION_RE.sub(r"\1\2ال\3", restored)
         restored = _HAMZA_BEFORE_AL_RE.sub(r"\1\2ال\3", restored)
+        restored = _STANDALONE_INVERTED_LA_RE.sub(r"\1لا", restored)
+        for broken, fixed in _UNAMBIGUOUS_LAM_ALEF_INVERSIONS:
+            if broken in restored:
+                restored = restored.replace(broken, fixed)
     return restored
 
 
@@ -96,7 +128,7 @@ def is_visually_reversed_arabic(raw_text: str) -> bool:
         return False
 
     score = 0
-    # Signal A: Pre-NFKC Presentation Form-B positional evidence
+    # Signal A: Pre-NFKC Presentation Form-B positional evidence (edges + interior)
     for tok in raw_text.split():
         ar_chars = [c for c in tok if _is_arabic_char(c)]
         if len(ar_chars) < 2:
@@ -109,6 +141,17 @@ def is_visually_reversed_arabic(raw_text: str) -> bool:
             score -= 3
         if ar_chars[-1] in _ARABIC_FINAL_FORMS:
             score -= 3
+        # Interior check: a final-form letter (including Lam-Alef final ﻼ) followed by
+        # a connecting/initial Arabic letter inside the same token proves visual-LTR order.
+        for idx in range(len(ar_chars) - 1):
+            cur, nxt = ar_chars[idx], ar_chars[idx + 1]
+            if cur in _ARABIC_FINAL_FORMS and (
+                nxt in _ARABIC_INITIAL_FORMS
+                or (cur in _LAM_ALEF_FINAL_FORMS and _is_arabic_char(nxt))
+            ):
+                score += 3
+            elif cur in _ARABIC_INITIAL_FORMS and nxt in _ARABIC_FINAL_FORMS:
+                score -= 2
 
     # Signal B: Base-Arabic structural heuristics after Presentation-Form decomposition
     norm = restore_presentation_forms(raw_text)
@@ -205,7 +248,16 @@ def fix_pdf_arabic_text(raw_text: str) -> str:
     rebuilt_parts: list[str] = []
     for kind, chunk in reversed(runs):
         if kind == "RTL":
-            rebuilt_parts.append(chunk[::-1])
+            # If this visually-reversed RTL token mixes Presentation Forms with an already-logical
+            # base Lam-Alef expansion (e.g. 'لا'), shield it as a single PF codepoint before reversing.
+            if any(0xFB50 <= ord(c) <= 0xFDFF or 0xFE70 <= ord(c) <= 0xFEFE for c in chunk):
+                protected = chunk
+                for pair, pf_ch in _BASE_LAM_ALEF_TO_PF:
+                    if pair in protected:
+                        protected = protected.replace(pair, pf_ch)
+                rebuilt_parts.append(protected[::-1])
+            else:
+                rebuilt_parts.append(chunk[::-1])
         elif kind == "LTR":
             rebuilt_parts.append(chunk)
         else:

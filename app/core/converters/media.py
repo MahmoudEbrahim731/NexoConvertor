@@ -60,6 +60,9 @@ def probe_media_streams(src: Path) -> dict[str, Any]:
         "width": 0,
         "height": 0,
         "fps": 30.0,
+        "video_codec": "",
+        "audio_codec": "",
+        "pix_fmt": "",
     }
     ffprobe = find_ffprobe()
     if ffprobe is None:
@@ -89,6 +92,8 @@ def probe_media_streams(src: Path) -> dict[str, Any]:
                 info["has_video"] = True
                 info["width"] = int(st.get("width") or 0)
                 info["height"] = int(st.get("height") or 0)
+                info["video_codec"] = str(st.get("codec_name") or "").lower()
+                info["pix_fmt"] = str(st.get("pix_fmt") or "").lower()
                 rate = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "30/1")
                 if "/" in rate:
                     num, den = rate.split("/", 1)
@@ -97,6 +102,8 @@ def probe_media_streams(src: Path) -> dict[str, Any]:
                         if 1.0 <= fps <= 120.0:
                             info["fps"] = fps
             elif ctype == "audio":
+                if not info["has_audio"]:
+                    info["audio_codec"] = str(st.get("codec_name") or "").lower()
                 info["has_audio"] = True
             elif ctype == "subtitle":
                 info["has_subtitle"] = True
@@ -384,8 +391,22 @@ class MediaConverter(BaseConverter):
         if progress_cb:
             progress_cb(5, f"Converting {src.name}...")
 
-        # Try fast lossless stream copy for compatible video containers first, fallback to transcode
-        can_try_copy = src_fmt in _VIDEO_SET and dst_fmt in (FileFormat.MP4, FileFormat.MKV, FileFormat.MOV)
+        # Try fast lossless stream copy only when dimensions are even & codecs are container-universal
+        can_try_copy = (
+            src_fmt in _VIDEO_SET
+            and dst_fmt in (FileFormat.MP4, FileFormat.MKV, FileFormat.MOV)
+            and not needs_transcode
+        )
+        if can_try_copy and find_ffprobe() is not None:
+            sinfo = probe_media_streams(src)
+            even_dims = sinfo["width"] > 0 and sinfo["height"] > 0 and sinfo["width"] % 2 == 0 and sinfo["height"] % 2 == 0
+            if not even_dims:
+                can_try_copy = False
+            elif dst_fmt in (FileFormat.MP4, FileFormat.MOV):
+                v_ok = sinfo["video_codec"] in ("h264", "hevc", "av1") and sinfo["pix_fmt"] in ("", "yuv420p")
+                a_ok = (not sinfo["has_audio"]) or sinfo["audio_codec"] in ("aac", "mp3", "ac3", "eac3", "opus")
+                if not (v_ok and a_ok):
+                    can_try_copy = False
         if can_try_copy:
             try:
                 with atomic_output_path(dst) as tmp:
